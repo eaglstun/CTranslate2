@@ -6,7 +6,7 @@ The fork's ranked engineering backlog lives in
 
 ## Prepared contribution: PR #2018 beam-search logits
 
-**Handoff recorded 2026-12-03. Ready locally; not pushed or submitted.**
+**Handoff recorded 2026-12-03. Code ready locally; branch not pushed. Findings and patch posted to the existing PR.**
 
 - Branch: `tests/beam-logits-2018`; worktree: `/private/tmp/ct2-pr2018`.
 - Base: upstream master `f06e9845`.
@@ -31,11 +31,12 @@ four shared-parent cases. The final fix passes all six and the full CPU suite:
 **377 passed, 16 skipped**, Release Accelerate/Ruy on M4 Max. GPU execution was not
 validated for this contribution. AI assistance is disclosed in both commits.
 
-**Next action:** coordinate with the existing PR author/maintainer, sharing the tests
-and the additional failure modes. The two commits allow taking coverage separately
-from the fix; do not assume the existing PR's one-line change is sufficient. No upstream
-comment or new PR has been posted for this work yet. Local branch/commit objects are
-the recovery points if the temporary worktree or validation logs disappear.
+**Published:** [findings, full regression-test patch, fix, and AI disclosure](https://github.com/OpenNMT/CTranslate2/pull/2018#issuecomment-7402773289).
+
+**Next action:** check the author/maintainer response and coordinate adoption. The two
+commits allow taking coverage separately from the fix; do not assume the original
+one-line change is sufficient. No separate PR has been opened. Local branch/commit
+objects are the recovery points if the temporary worktree or validation logs disappear.
 
 ## Prepared contribution: upstream PR #2163 cache-reordering coverage
 
