@@ -13,7 +13,8 @@ namespace ctranslate2 {
   enum class Device {
     CPU,
     CUDA,
-    METAL
+    METAL,
+    MPS
   };
 
   Device str_to_device(const std::string& device);
@@ -27,6 +28,11 @@ namespace ctranslate2 {
 
   void synchronize_device(Device device, int index);
   void synchronize_stream(Device device);
+  // Same as synchronize_stream for code that cannot report an error, such as a
+  // worker thread going idle. On MPS, the failure of an asynchronous command
+  // buffer is logged and kept for the next operation on the stream instead of
+  // being thrown. Identical to synchronize_stream on the other devices.
+  void synchronize_stream_nothrow(Device device);
 
   void destroy_context(Device device);
 
@@ -76,7 +82,6 @@ namespace ctranslate2 {
 #ifdef CT2_WITH_TENSOR_PARALLEL
     static uint64_t getHostHash(const char *string);
     static void getHostName(char *hostname, int maxlen);
-    static std::vector<ncclComm_t*> _nccl_comms;
 #endif
   };
 }

@@ -356,43 +356,49 @@ namespace ctranslate2 {
       }
       if (_quantized_gemm) {
         const auto device = input.device();
+
+        if (!affected_by_tp
+            && qscale
+            && _output_type == input.dtype()
+            && _gemm_op.try_weight_only_int8(input,
+                                              *weight,
+                                              *qscale,
+                                              output,
+                                              _activation_type,
+                                              bias,
+                                              residual))
+          return;
+
         StorageView qinput(_weight.dtype(), device);
         StorageView qinput_scale(_qscale->dtype(), device);
-        StorageView qoutput(DataType::INT32, device);
-        const StorageView* pinput = &input;
-
         if (affected_by_tp) {
           StorageView input_reshaped(input.shape(), input.dtype(), input.device());
           Shape shape = input.shape();
-          dim_t batch_size = shape[0];
           dim_t depth = shape[shape.size() - 1];
-          dim_t length = shape[shape.size() - 2];
-          StorageView input_gather_all({1, depth * ScopedMPISetter::getNRanks(), batch_size * length}, input.dtype(), input.device());
+          dim_t rows = input.size() / depth;
+          StorageView input_gather_all({1, depth * ScopedMPISetter::getNRanks(), rows}, input.dtype(), input.device());
           ops::Transpose transpose_op({0, 2, 1});
-          // Transpose input B x L x D -> B x D x L
-          if (batch_size > 1) {
-            input_reshaped.shallow_copy(const_cast<StorageView&>(input));
-            input_reshaped.reshape({1, batch_size * length, depth});
-            pinput = &input_reshaped;
-          }
+          // Flatten leading dimensions before gathering across ranks.
+          input_reshaped.shallow_copy(const_cast<StorageView&>(input));
+          input_reshaped.reshape({1, rows, depth});
           StorageView input_t(input.dtype(), input.device());
-          transpose_op(*pinput, input_t);
+          transpose_op(input_reshaped, input_t);
           ops::GatherAll gather_ops;
           gather_ops(input_t, input_gather_all);
-          input_t.resize({1, batch_size * length, depth * ScopedMPISetter::getNRanks()});
+          input_t.resize({1, rows, depth * ScopedMPISetter::getNRanks()});
           transpose_op(input_gather_all, input_t);
           StorageView qinput_tmp(_weight.dtype(), device);
           _quantize_op(input_t, qinput_tmp, qinput_scale);
           dim_t index = _weight.dim(-1) * ScopedMPISetter::getCurRank();
           dim_t size = _weight.dim(-1);
           ops::Slide(-1, index, size)(qinput_tmp, qinput);
-          if (batch_size > 1)
-            qinput.reshape({batch_size, length, depth});
+          qinput.reshape(shape);
         }
         else {
           _quantize_op(input, qinput, qinput_scale);
         }
 
+        StorageView qoutput(DataType::INT32, device);
         _gemm_op(qinput, *weight, qoutput, compensation);
         _dequantize_op(qoutput,
                        qinput_scale,
@@ -443,6 +449,25 @@ namespace ctranslate2 {
       } else {
         _gemm_op(input, *weight, output, nullptr, bias, residual);
       }
+    }
+
+    void Dense::forward_with_post_layer_norm(const StorageView& input,
+                                             const StorageView& residual,
+                                             const LayerNorm& layer_norm,
+                                             StorageView& output) const {
+      const StorageView* weight = _partial_weight.empty() ? &_weight : &_partial_weight;
+      const StorageView* bias = _partial_bias.empty() ? _bias : &_partial_bias;
+      if (layer_norm.supports_fused_bias_residual(input.device(), input.dtype())
+          && !_quantized_gemm
+          && !_qzero
+          && !_activation_type
+          && bias) {
+        _gemm_op(input, *weight, output);
+        if (layer_norm.apply_fused_bias_residual(output, *bias, residual, output))
+          return;
+      }
+      (*this)(input, output, &residual);
+      layer_norm(output, output);
     }
 
 
@@ -515,6 +540,25 @@ namespace ctranslate2 {
       // Fallback (all non-Metal devices / other dtypes): the equivalent unfused sequence.
       ops::Add()(a, b, sum_out);
       operator()(sum_out, normed_out);
+    }
+
+    bool LayerNorm::apply_fused_bias_residual(const StorageView& input,
+                                              const StorageView& bias,
+                                              const StorageView& residual,
+                                              StorageView& output) const {
+      if (!_beta)
+        return false;
+
+      return ops::LayerNorm(-1, _epsilon).try_fused_bias_residual(*_beta,
+                                                                  _gamma,
+                                                                  input,
+                                                                  bias,
+                                                                  residual,
+                                                                  output);
+    }
+
+    bool LayerNorm::supports_fused_bias_residual(Device device, DataType dtype) const {
+      return _beta && ops::LayerNorm(-1, _epsilon).supports_fused_bias_residual(device, dtype);
     }
 
 

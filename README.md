@@ -8,9 +8,10 @@ It runs models on its own custom engine. The engine uses tricks like weight quan
 
 These model types are supported:
 
-- Encoder-decoder models: Transformer base/big, M2M-100, NLLB, BART, mBART, Pegasus, T5, Whisper, T5Gemma, T5Gemma2, MADLAD-400
-- Decoder-only models: GPT-2, GPT-J, GPT-NeoX, OPT, BLOOM, MPT, Llama, Mistral, Gemma, CodeGen, GPTBigCode, Falcon, Qwen2
-- Encoder-only models: BERT, DistilBERT, XLM-RoBERTa
+* Encoder-decoder models: Transformer base/big, M2M-100, NLLB, BART, mBART, Pegasus, T5, UMT5, Whisper, T5Gemma, T5Gemma2, MADLAD-400
+* Decoder-only models: GPT-2, GPT-J, GPT-NeoX, OPT, BLOOM, MPT, Llama, Mistral, Gemma, CodeGen, GPTBigCode, Falcon, Qwen2
+* Encoder-only models: BERT, DistilBERT, XLM-RoBERTa
+* Text-to-speech (TTS) models: Drama 3 (experimental)
 
 Before you can run a model, you convert it to an optimized format. The library ships converters for several frameworks:
 
@@ -61,9 +62,13 @@ See the [documentation](https://opennmt.net/CTranslate2) for more details and ex
 
 Have an AMD ROCm GPU? We provide separate Python wheels on the [releases page](https://github.com/OpenNMT/CTranslate2/releases/).
 
-## Web Server
+**Apple Metal (experimental).** Apple Silicon GPUs can be used with `device="mps"`. The backend is included in Apple Silicon Python wheels and can be enabled in source builds with `-DWITH_MPS=ON`. It remains an explicit runtime opt-in: `device="auto"` always selects CPU. See [hardware support](docs/hardware_support.md) for the supported features.
 
-[ctranslate2-web-server](https://github.com/jordimas/ctranslate2-web-server) wraps CTranslate2 in a web server with an OpenAI-compatible REST API. If your app already talks to the OpenAI API, it can use CTranslate2 models with little change.
+## Recommended libraries
+
+* [ctranslate2-web-server](https://github.com/jordimas/ctranslate2-web-server): a web server exposing an OpenAI-compatible REST API for CTranslate2 models.
+* [faster-whisper](https://github.com/SYSTRAN/faster-whisper): fast speech-to-text transcription with Whisper and CTranslate2.
+* [faster-tts](https://github.com/jordimas/faster_tts): text-to-speech with CTranslate2 and experimental Drama 3 support.
 
 ## Benchmarks
 

@@ -7,8 +7,20 @@
 #ifdef CT2_WITH_METAL
 #  include "metal/utils.h"
 #endif
+
+#ifdef CT2_WITH_MPS
+#  include "mps/utils.h"
+#endif
+#ifdef CT2_WITH_RUY
+#  include "cpu/backend.h"
+#endif
+#ifdef _WIN32
+#  include "cpu/parallel.h"
+#endif
+
 #ifdef CT2_WITH_TENSOR_PARALLEL
 #  include <unistd.h>
+#  include <cstdio>
 #endif
 
 #include "device_dispatch.h"
@@ -30,14 +42,26 @@ namespace ctranslate2 {
 #else
       throw std::invalid_argument("This CTranslate2 package was not compiled with Metal support");
 #endif
-    if (device == "auto" || device == "AUTO")
-#ifdef CT2_WITH_CUDA
-      return cuda::has_gpu() ? Device::CUDA : Device::CPU;
-#elif defined(CT2_WITH_METAL)
-      return metal::has_gpu() ? Device::METAL : Device::CPU;
+    if (device == "mps" || device == "MPS")
+#ifdef CT2_WITH_MPS
+      return Device::MPS;
 #else
-      return Device::CPU;
+      throw std::invalid_argument("This CTranslate2 package was not compiled with MPS support");
 #endif
+    if (device == "auto" || device == "AUTO") {
+#ifdef CT2_WITH_CUDA
+      if (cuda::has_gpu())
+        return Device::CUDA;
+#endif
+#ifdef CT2_WITH_METAL
+      if (metal::has_gpu())
+        return Device::METAL;
+#endif
+      // MPS is experimental and remains an explicit opt-in backend.  In
+      // particular, compiling with CT2_WITH_MPS must not change the behavior
+      // of existing applications that use device="auto".
+      return Device::CPU;
+    }
     throw std::invalid_argument("unsupported device " + device);
   }
 
@@ -49,6 +73,8 @@ namespace ctranslate2 {
       return "metal";
     case Device::CPU:
       return "cpu";
+    case Device::MPS:
+      return "mps";
     }
     return "";
   }
@@ -73,6 +99,12 @@ namespace ctranslate2 {
 #endif
     case Device::CPU:
       return 1;
+    case Device::MPS:
+#ifdef CT2_WITH_MPS
+      return mps::get_device_count();
+#else
+      return 0;
+#endif
     }
     return 0;
   }
@@ -121,6 +153,18 @@ namespace ctranslate2 {
   }
 #endif
 
+#ifdef CT2_WITH_MPS
+  template<>
+  int get_device_index<Device::MPS>() {
+    return mps::get_device_index();
+  }
+
+  template<>
+  void set_device_index<Device::MPS>(int index) {
+    mps::set_device_index(index);
+  }
+#endif
+
   int get_device_index(Device device) {
     int index = 0;
 #ifdef CT2_WITH_METAL
@@ -149,11 +193,20 @@ namespace ctranslate2 {
       const ScopedDeviceSetter scoped_device_setter(device, index);
       cudaDeviceSynchronize();
     }
-#elif defined(CT2_WITH_METAL)
+#endif
+#ifdef CT2_WITH_METAL
     if (device == Device::METAL)
       metal::synchronize();
-    (void)index;
-#else
+#endif
+#ifdef CT2_WITH_MPS
+    if (device == Device::MPS) {
+      const ScopedDeviceSetter scoped_device_setter(device, index);
+      // Called from ~Model, which cannot throw: a failed command buffer is
+      // logged and stays on the stream that submitted it.
+      mps::synchronize_all_nothrow();
+    }
+#endif
+#if !defined(CT2_WITH_CUDA) && !defined(CT2_WITH_MPS)
     (void)device;
     (void)index;
 #endif
@@ -164,28 +217,53 @@ namespace ctranslate2 {
     if (device == Device::CUDA) {
       cudaStreamSynchronize(cuda::get_cuda_stream());
     }
-#elif defined(CT2_WITH_METAL)
+#endif
+#ifdef CT2_WITH_METAL
     if (device == Device::METAL)
       metal::synchronize();
-#else
+#endif
+#ifdef CT2_WITH_MPS
+    if (device == Device::MPS)
+      mps::synchronize();
+#endif
+#if !defined(CT2_WITH_CUDA) && !defined(CT2_WITH_MPS)
     (void)device;
 #endif
   }
 
-  void destroy_context(Device device) {
-#ifdef CT2_WITH_CUDA
-      if (device == Device::CUDA) {
-          cuda::free_curand_states();
-      }
-#else
-      (void)device;
+  void synchronize_stream_nothrow(Device device) {
+#ifdef CT2_WITH_MPS
+    if (device == Device::MPS) {
+      mps::synchronize_nothrow();
+      return;
+    }
 #endif
+    synchronize_stream(device);
   }
 
-  // Initialize the static member variable
-#ifdef CT2_WITH_TENSOR_PARALLEL
-    std::vector<ncclComm_t*> ScopedMPISetter::_nccl_comms;
+  void destroy_context(Device device) {
+#ifdef CT2_WITH_CUDA
+    if (device == Device::CUDA)
+      cuda::free_curand_states();
 #endif
+
+#if defined(CT2_WITH_RUY) && defined(_WIN32)
+    if (device == Device::CPU) {
+      // Windows only. Release this worker thread's ruy::Context here (a normal
+      // execution context) rather than at thread exit, where joining ruy's
+      // internal threads deadlocks ThreadPool shutdown (ctranslate2-rs#64).
+      // Other platforms rely on thread_local RAII — see cpu/backend.cc.
+      cpu::clear_ruy_context();
+    }
+#endif
+#if defined(_WIN32) && !defined(_OPENMP)
+    // Same deadlock, for the thread pool used without OpenMP.
+    cpu::clear_thread_pool();
+#endif
+
+    (void)device;
+  }
+
   int my_rank = 0;
   int local_rank = 0;
   int n_ranks = 1;
@@ -238,32 +316,43 @@ namespace ctranslate2 {
   }
 
   ncclComm_t ScopedMPISetter::getNcclComm() {
-    static thread_local ncclComm_t comm;
+    struct Comm {
+      ncclComm_t handle = nullptr;
+      int device = 0;
+
+      ~Comm() noexcept {
+        if (!handle)
+          return;
+        try {
+          CUDA_CHECK(cudaSetDevice(device));
+          CUDA_CHECK(cudaDeviceSynchronize());
+          NCCL_CHECK(ncclCommFinalize(handle));
+          NCCL_CHECK(ncclCommDestroy(handle));
+        } catch (const std::exception& e) {
+          std::fprintf(stderr, "CTranslate2: NCCL cleanup failed: %s\n", e.what());
+        }
+      }
+    };
+    // Thread-local destructors run before process-exit CUDA/MPI cleanup.
+    static thread_local Comm comm;
     static thread_local ncclUniqueId id;
 
-    if (comm == nullptr) {
+    if (!comm.handle) {
       int nRanks = ScopedMPISetter::getNRanks();
       int myRank = ScopedMPISetter::getCurRank();
       if (myRank == 0) {
           ncclGetUniqueId(&id);
       }
       MPI_CHECK(MPI_Bcast((void *) &id, sizeof(id), STUB_MPI_BYTE, 0, STUB_MPI_COMM_WORLD));
-      NCCL_CHECK(ncclCommInitRank(&comm, nRanks, id, myRank));
-      _nccl_comms.push_back(&comm);
+      CUDA_CHECK(cudaGetDevice(&comm.device));
+      NCCL_CHECK(ncclCommInitRank(&comm.handle, nRanks, id, myRank));
     }
-    return comm;
+    return comm.handle;
   }
 #endif
 
   void ScopedMPISetter::finalize() {
 #ifdef CT2_WITH_TENSOR_PARALLEL
-    for (auto* comm : _nccl_comms) {
-        //finalizing NCCL
-        if (*comm) {
-          NCCL_CHECK(ncclCommFinalize(*comm));
-          NCCL_CHECK(ncclCommDestroy(*comm));
-        }
-    }
     MPI_CHECK(MPI_Finalize());
 #endif
   }
