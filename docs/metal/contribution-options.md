@@ -4,6 +4,39 @@ Prepared upstream contributions and optional writeup/discussion follow-ups live 
 The fork's ranked engineering backlog lives in
 [`METAL_NEXT_STEPS.md`](../../METAL_NEXT_STEPS.md).
 
+## Prepared contribution: PR #2018 beam-search logits
+
+**Handoff recorded 2026-12-03. Ready locally; not pushed or submitted.**
+
+- Branch: `tests/beam-logits-2018`; worktree: `/private/tmp/ct2-pr2018`.
+- Base: upstream master `f06e9845`.
+- Tests: `a1068f12` — six download-free cases in `tests/decoding_test.cc`.
+  This test-only commit intentionally fails before the fix.
+- Fix: `a21673ea` — select the actual parent row using `gather_indices`, construct
+  an explicit one-row result vector, and copy rows shared by finished hypotheses.
+- Related [PR #2018](https://github.com/OpenNMT/CTranslate2/pull/2018), reviewed head
+  `70af98bc921b114139cf9c1eb129bd7393d6bdd7`.
+
+The maintainer requested independent logits checks with multiple batches/beams and
+hypotheses finishing immediately and later. Tests also force parent-rank changes,
+multiple children from one parent, batch compaction, and both CPU first-step expansion
+paths. Expected logits are recomputed from returned hypothesis prefixes, not gathered
+from the search's own row indices.
+
+On current upstream, all six fail. Applying #2018's proposed replacement line to that
+same base also fails all six: passing a `StorageView` to the result vector constructor
+converts through bool and creates an empty row. Fixing construction but selecting by
+candidate rank fails four cases; selecting the correct parent but moving its row fails
+four shared-parent cases. The final fix passes all six and the full CPU suite:
+**377 passed, 16 skipped**, Release Accelerate/Ruy on M4 Max. GPU execution was not
+validated for this contribution. AI assistance is disclosed in both commits.
+
+**Next action:** coordinate with the existing PR author/maintainer, sharing the tests
+and the additional failure modes. The two commits allow taking coverage separately
+from the fix; do not assume the existing PR's one-line change is sufficient. No upstream
+comment or new PR has been posted for this work yet. Local branch/commit objects are
+the recovery points if the temporary worktree or validation logs disappear.
+
 ## Prepared contribution: upstream PR #2163 cache-reordering coverage
 
 **Handoff recorded 2026-12-03. Ready locally; not pushed or submitted as a PR.**
