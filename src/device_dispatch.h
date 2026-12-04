@@ -4,10 +4,6 @@
 
 #include "ctranslate2/devices.h"
 
-#ifdef CT2_WITH_METAL
-#  include "metal/utils.h"
-#endif
-
 #define UNSUPPORTED_DEVICE_CASE(DEVICE)                       \
   case DEVICE: {                                              \
     throw std::runtime_error("unsupported device " #DEVICE);  \
@@ -22,6 +18,10 @@
   }
 
 #define SINGLE_ARG(...) __VA_ARGS__
+
+#ifdef CT2_WITH_METAL
+#  include "metal/utils.h"
+#endif
 
 // Metal bring-up uses the CPU implementation as a reference backend. On Apple Silicon's
 // unified memory, a Metal buffer's contents pointer is CPU-addressable, so binding
@@ -46,18 +46,58 @@
 #  define METAL_DEVICE_CASE(STMTS) UNSUPPORTED_DEVICE_CASE(Device::METAL)
 #endif
 
-#ifndef CT2_WITH_CUDA
+
+#if defined(CT2_WITH_CUDA) && defined(CT2_WITH_MPS)
 #  define DEVICE_DISPATCH(DEVICE, STMTS)                \
   switch (DEVICE) {                                     \
-    UNSUPPORTED_DEVICE_CASE(Device::CUDA)               \
     METAL_DEVICE_CASE(SINGLE_ARG(STMTS))                \
+    DEVICE_CASE(Device::CUDA, SINGLE_ARG(STMTS))        \
+    DEVICE_CASE(Device::MPS, SINGLE_ARG(STMTS))         \
     DEVICE_CASE(Device::CPU, SINGLE_ARG(STMTS))         \
+  }
+#  define GPU_DEVICE_DISPATCH(DEVICE, STMTS)            \
+  switch (DEVICE) {                                     \
+    UNSUPPORTED_DEVICE_CASE(Device::METAL)                \
+    DEVICE_CASE(Device::CUDA, SINGLE_ARG(STMTS))        \
+    DEVICE_CASE(Device::MPS, SINGLE_ARG(STMTS))         \
+    UNSUPPORTED_DEVICE_CASE(Device::CPU)                \
+  }
+#elif defined(CT2_WITH_MPS)
+#  define DEVICE_DISPATCH(DEVICE, STMTS)                \
+  switch (DEVICE) {                                     \
+    METAL_DEVICE_CASE(SINGLE_ARG(STMTS))                \
+    UNSUPPORTED_DEVICE_CASE(Device::CUDA)               \
+    DEVICE_CASE(Device::MPS, SINGLE_ARG(STMTS))         \
+    DEVICE_CASE(Device::CPU, SINGLE_ARG(STMTS))         \
+  }
+#  define GPU_DEVICE_DISPATCH(DEVICE, STMTS)            \
+  switch (DEVICE) {                                     \
+    UNSUPPORTED_DEVICE_CASE(Device::METAL)                \
+    UNSUPPORTED_DEVICE_CASE(Device::CUDA)               \
+    DEVICE_CASE(Device::MPS, SINGLE_ARG(STMTS))         \
+    UNSUPPORTED_DEVICE_CASE(Device::CPU)                \
+  }
+#elif defined(CT2_WITH_CUDA)
+#  define DEVICE_DISPATCH(DEVICE, STMTS)                \
+  switch (DEVICE) {                                     \
+    METAL_DEVICE_CASE(SINGLE_ARG(STMTS))                \
+    DEVICE_CASE(Device::CUDA, SINGLE_ARG(STMTS))        \
+    UNSUPPORTED_DEVICE_CASE(Device::MPS)                \
+    DEVICE_CASE(Device::CPU, SINGLE_ARG(STMTS))         \
+  }
+#  define GPU_DEVICE_DISPATCH(DEVICE, STMTS)            \
+  switch (DEVICE) {                                     \
+    UNSUPPORTED_DEVICE_CASE(Device::METAL)                \
+    DEVICE_CASE(Device::CUDA, SINGLE_ARG(STMTS))        \
+    UNSUPPORTED_DEVICE_CASE(Device::MPS)                \
+    UNSUPPORTED_DEVICE_CASE(Device::CPU)                \
   }
 #else
 #  define DEVICE_DISPATCH(DEVICE, STMTS)                \
   switch (DEVICE) {                                     \
-    DEVICE_CASE(Device::CUDA, SINGLE_ARG(STMTS))        \
     METAL_DEVICE_CASE(SINGLE_ARG(STMTS))                \
+    UNSUPPORTED_DEVICE_CASE(Device::CUDA)               \
+    UNSUPPORTED_DEVICE_CASE(Device::MPS)                \
     DEVICE_CASE(Device::CPU, SINGLE_ARG(STMTS))         \
   }
 #endif

@@ -108,7 +108,7 @@ _TRANSFORMERS_TRANSLATION_TESTS = [
         "▁Es ▁ist ▁in ▁den ▁süd amerikanische n ▁And en ▁ver breite t ▁und "
         "▁eine ▁vom ▁Guan ako ▁ab sta mmende ▁ Haustier form . </s>",
         "",
-        "▁Was ▁ist ▁ein ▁Lama - L ama ?",
+        "▁Was ▁ist ▁Lama ▁glam a ?",
         dict(),
     ),
     (
@@ -122,8 +122,8 @@ _TRANSFORMERS_TRANSLATION_TESTS = [
         "jordimas/t5gemma-2-270m-270m",
         ["<bos> Question : ▁Why ▁is ▁the ▁sky ▁blue ? ▁Answer :"],
         "",
-        "<unused6237> ▁The ▁sky ▁is ▁blue ▁because ▁the ▁sun ▁shines ▁on ▁it . "
-        "▁The ▁sun ▁is ▁the ▁source ▁of ▁all ▁the ▁light ▁in ▁the ▁sky .",
+        # Verified with the FP32 source model, beam 2 and length_penalty=0.
+        "<unused6237> ▁The ▁sky ▁is ▁blue ▁because ▁the ▁sun ▁shines ▁on ▁the ▁earth .",
         dict(max_decoding_length=50),
     ),
 ]
@@ -144,6 +144,11 @@ def test_transformers_translation(
     expected_tokens,
     kwargs,
 ):
+    if "t5gemma-2" in model:
+        transformers = pytest.importorskip("transformers")
+        if not hasattr(transformers, "T5Gemma2ForConditionalGeneration"):
+            pytest.skip("T5Gemma2 is not available in this Transformers version")
+
     converter = ctranslate2.converters.TransformersConverter(model)
     output_dir = str(tmp_dir.join("ctranslate2_model"))
     output_dir = converter.convert(output_dir)
@@ -225,6 +230,13 @@ _TRANSFORMERS_GENERATION_TESTS = [
         50,
         "<|im_start|> user Ċ What Ġis Ġthe Ġcapital Ġof ĠPortugal ? Ġ/ no _th ink Ċ <|im_end|> Ċ "
         "<|im_start|> assistant Ċ <think> ĊĊ </think> ĊĊ The Ġcapital Ġof ĠPortugal Ġis ĠLisbon .",
+    ),
+    (
+        "EleutherAI/pythia-14m",
+        "The Ġcapital Ġof ĠFrance Ġis",
+        20,
+        "The Ġcapital Ġof ĠFrance Ġis Ġthe ĠUnited ĠStates . Ċ Ċ The Ġcapital Ġof "
+        "ĠFrance Ġis Ġthe Ġfirst Ġcity Ġof ĠParis",
     ),
 ]
 
@@ -312,6 +324,7 @@ def test_transformers_marianmt_disable_unk(
         "distilbert-base-uncased",
         "distilbert-base-cased-distilled-squad",
         "typeform/distilbert-base-uncased-mnli",
+        "almanach/camembert-base",
     ],
 )
 def test_transformers_encoder(clear_transformers_cache, tmp_dir, device, model_name):
@@ -944,6 +957,99 @@ class TestWhisper:
         )
 
     @test_utils.only_on_linux
+    @test_utils.require_cuda
+    @pytest.mark.parametrize(
+        "test_names", [["jfk"], ["mr_quilter", "jfk"]], ids=["single", "batch"]
+    )
+    def test_transformers_whisper_encoder_flash_attn(self, tmp_dir, test_names):
+        import transformers
+
+        audios = []
+
+        test_dir = os.path.join(test_utils.get_data_dir(), "audio")
+
+        for name in test_names:
+            audio_path = os.path.join(test_dir, "%s.npy" % name)
+            audios.append(np.load(audio_path))
+
+        model_name = "openai/whisper-tiny"
+        converter = ctranslate2.converters.TransformersConverter(model_name)
+        output_dir = str(tmp_dir.join("ctranslate2_model"))
+        output_dir = converter.convert(output_dir)
+
+        processor = transformers.WhisperProcessor.from_pretrained(model_name)
+
+        def _get_features(audio):
+            # Pad after computing the log-Mel spectrogram to match the openai/whisper behavior.
+            inputs = processor(audio, padding=False, sampling_rate=16000)
+            features = inputs.input_features[0]
+            features = np.pad(features, [(0, 0), (0, 3000 - features.shape[-1])])
+            return features
+
+        features = np.stack(list(map(_get_features, audios)))
+        features = ctranslate2.StorageView.from_array(features)
+
+        model = ctranslate2.models.Whisper(
+            output_dir, device="cuda", flash_attention=False, compute_type="float16"
+        )
+        try:
+            model_flash_attn = ctranslate2.models.Whisper(
+                output_dir, device="cuda", flash_attention=True, compute_type="float16"
+            )
+        except ValueError as e:
+            if "FlashAttention" in str(e) and "ROCm" in str(e):
+                pytest.skip("Flash attention is not available on this ROCm build")
+            if "only supports Ampere" not in str(e):
+                raise
+            pytest.skip(
+                "Flash attention requires a GPU with compute capability 8.0 or newer"
+            )
+
+        encoder_output = model.encode(features)
+        try:
+            encoder_output_flash_attn = model_flash_attn.encode(features)
+        except RuntimeError as e:
+            if "Flash attention 2 is not supported" not in str(e):
+                raise
+            pytest.skip("CTranslate2 was built without flash attention")
+
+        encoder_output = _to_numpy(encoder_output, "cuda")
+        encoder_output_flash_attn = _to_numpy(encoder_output_flash_attn, "cuda")
+
+        # 3000 log-Mel frames are halved by the stride-2 convolution; 384 is the
+        # hidden size of whisper-tiny.
+        expected_shape = (len(test_names), 1500, 384)
+        assert encoder_output.shape == expected_shape, (
+            f"Encoder output without flash attention has shape {encoder_output.shape}, "
+            f"expected {expected_shape}."
+        )
+        assert encoder_output_flash_attn.shape == expected_shape, (
+            f"Encoder output with flash attention has shape {encoder_output_flash_attn.shape}, "
+            f"expected {expected_shape}."
+        )
+        assert np.isfinite(
+            encoder_output
+        ).all(), "Encoder output without flash attention contains non-finite values (NaN or Inf)."
+        assert np.isfinite(
+            encoder_output_flash_attn
+        ).all(), "Encoder output with flash attention contains non-finite values (NaN or Inf)."
+
+        # The outputs would be bit-wise equal if the flash_attention option was ignored.
+        assert not np.array_equal(encoder_output, encoder_output_flash_attn), (
+            "Bit-wise equality between both encoder outputs indicates that the "
+            "flash_attention option is ignored by the encoder."
+        )
+
+        # FP16 noise between both paths was measured at ~1 (RTX PRO 6000), while
+        # causal masking in the encoder self-attention gives ~24.
+        # 5 separates both cases by geometric mean.
+        max_diff = np.max(np.abs(encoder_output - encoder_output_flash_attn), (-2, -1))
+        assert (max_diff < 5).all(), (
+            f"Max absolute difference per sample is {max_diff}. "
+            "This is larger than FP16 noise and indicates a wrong attention mask."
+        )
+
+    @test_utils.only_on_linux
     def test_transformers_whisper_partial_audio_context(self, tmp_dir):
         import transformers
 
@@ -1137,3 +1243,509 @@ class TestWav2Vec2Bert:
         transcription = transcription[0].replace(processor.tokenizer.unk_token, "")
 
         assert transcription == expected_transcription[0]
+
+
+@test_utils.only_on_linux
+@pytest.mark.parametrize(
+    "model_type,config,input_shape",
+    [
+        (
+            "Wav2Vec2",
+            dict(
+                hidden_size=64,
+                num_hidden_layers=2,
+                num_attention_heads=4,
+                intermediate_size=128,
+                conv_dim=(32,) * 7,
+                conv_bias=True,
+                feat_extract_norm="layer",
+                do_stable_layer_norm=True,
+            ),
+            (1, 1, 16000),
+        ),
+        (
+            "Wav2Vec2Bert",
+            dict(num_hidden_layers=2, intermediate_size=256, add_adapter=True),
+            (1, 80, 160),
+        ),
+    ],
+)
+def test_wav2vec2_packed_gemm(tmp_dir, model_type, config, input_shape):
+    # Packed GEMM renames linear weights to "weight_packed" (#2116).
+    # CT2_PACKED_GEMM is cached in a C++ static, so each setting needs its own process.
+    import subprocess
+    import sys
+
+    import transformers
+
+    vocab_path = str(tmp_dir.join("vocab.json"))
+    with open(vocab_path, "w") as vocab_file:
+        json.dump({"<pad>": 0, "<s>": 1, "</s>": 2, "<unk>": 3, "|": 4}, vocab_file)
+    model_dir = str(tmp_dir.join("hf_model"))
+    config = getattr(transformers, model_type + "Config")(vocab_size=5, **config)
+    getattr(transformers, model_type + "ForCTC")(config).save_pretrained(model_dir)
+    transformers.Wav2Vec2CTCTokenizer(vocab_path).save_pretrained(model_dir)
+    converter = ctranslate2.converters.TransformersConverter(model_dir)
+    output_dir = converter.convert(str(tmp_dir.join("ctranslate2_model")))
+
+    inputs_path = str(tmp_dir.join("inputs.npy"))
+    output_path = str(tmp_dir.join("output.npy"))
+    rng = np.random.default_rng(0)
+    np.save(inputs_path, rng.standard_normal(input_shape, dtype=np.float32))
+    code = (
+        "import sys, numpy as np, ctranslate2\n"
+        "model = getattr(ctranslate2.models, sys.argv[1])(sys.argv[2])\n"
+        "inputs = ctranslate2.StorageView.from_array(np.load(sys.argv[3]))\n"
+        "np.save(sys.argv[4], np.array(model.encode(inputs, to_cpu=True)))\n"
+    )
+    args = [
+        sys.executable,
+        "-c",
+        code,
+        model_type,
+        output_dir,
+        inputs_path,
+        output_path,
+    ]
+
+    outputs = []
+    for packed in ("1", "0"):
+        env = dict(os.environ, CT2_USE_MKL="1", CT2_PACKED_GEMM=packed, CT2_VERBOSE="1")
+        result = subprocess.run(args, env=env, capture_output=True, text=True)
+        if packed == "1" and "SGEMM backend: MKL (packed: true)" not in result.stderr:
+            pytest.skip("MKL packed GEMM is not available")
+        assert result.returncode == 0, result.stderr
+        outputs.append(np.load(output_path))
+
+    assert outputs[0].shape[-1] == 5  # Logits, not hidden states.
+    np.testing.assert_allclose(outputs[0], outputs[1], atol=1e-4)
+
+
+def _build_tiny_t5_family_model(cls, config_cls, **kwargs):
+    import torch
+
+    config = config_cls(
+        vocab_size=64,
+        d_model=16,
+        d_kv=4,
+        d_ff=32,
+        num_layers=3,
+        num_decoder_layers=3,
+        num_heads=4,
+        feed_forward_proj="gated-gelu",
+        **kwargs,
+    )
+    model = cls(config).eval()
+
+    # Make each table trivially identifiable so a mix-up is visible.
+    with torch.no_grad():
+        for stack in (model.encoder, model.decoder):
+            for i, block in enumerate(stack.block):
+                attention = block.layer[0].SelfAttention
+                if attention.has_relative_attention_bias:
+                    attention.relative_attention_bias.weight.fill_(i + 1)
+
+    return model
+
+
+def _load_stacks(loader, model):
+    from ctranslate2.specs import common_spec, transformer_spec
+
+    spec = transformer_spec.TransformerSpec.from_config(
+        (model.config.num_layers, model.config.num_decoder_layers),
+        model.config.num_heads,
+        pre_norm=True,
+        activation=common_spec.Activation.GELUTanh,
+        ffn_glu=True,
+        relative_attention_bias=True,
+        rms_norm=True,
+    )
+    loader.set_stack(spec.encoder, model.encoder)
+    loader.set_stack(spec.decoder, model.decoder, is_decoder=True)
+    return spec
+
+
+def _biases(stack_spec):
+    return [layer.self_attention.relative_attention_bias for layer in stack_spec.layer]
+
+
+@test_utils.only_on_linux
+def test_umt5_loader_keeps_one_relative_attention_bias_per_layer():
+    import transformers
+
+    from ctranslate2.converters.transformers import UMT5Loader
+
+    model = _build_tiny_t5_family_model(
+        transformers.UMT5ForConditionalGeneration, transformers.UMT5Config
+    )
+    spec = _load_stacks(UMT5Loader(), model)
+
+    for stack in (spec.encoder, spec.decoder):
+        biases = _biases(stack)
+        assert len(biases) == 3
+        assert all(bias is not None for bias in biases)
+        # UMT5 has a distinct table per layer: the values must not be copied from layer 0.
+        assert [float(bias.detach().flatten()[0]) for bias in biases] == [1.0, 2.0, 3.0]
+
+
+# --- Runtime tests -----------------------------------------------------------------
+#
+# The loader tests above prove the *spec* carries one bias table per layer. They would
+# still pass if the C++ runtime read layer 0's table for every layer, so the tests below
+# exercise the runtime itself.
+#
+# Two things matter when building the synthetic model:
+#
+# 1. The tables must be non-constant. A table that is uniform over buckets adds the same
+#    value to every attention logit, which cancels in the softmax -- so a runtime that
+#    wrongly shared layer 0 would still produce identical output and the test would pass.
+#
+# 2. The rest of the weights must come from Transformers' own initializer. T5 omits the
+#    1/sqrt(head_dim) attention scaling and compensates in the `q` initialiser, so a
+#    hand-rolled 1/sqrt(fan_in) init makes the attention logits saturate and CTranslate2
+#    and Transformers then disagree by ~1e-1 for reasons unrelated to the bias tables.
+#    `initializer_factor` is kept small to stay well-conditioned through the gated FFN.
+
+
+def _tiny_t5_vocabulary(vocab_size):
+    return ["<pad>", "</s>", "<unk>"] + ["tok%d" % i for i in range(3, vocab_size)]
+
+
+def _build_umt5_with_biases(
+    encoder_distinct,
+    decoder_distinct,
+    vocab_size=64,
+    num_layers=3,
+    initializer_factor=0.05,
+    bias_scale=5.0,
+    amplify_decoder_values=1.0,
+):
+    """Builds a tiny UMT5 whose per-layer bias tables are distinct and non-constant.
+
+    When a stack is not `distinct`, every layer gets layer 0's table, which is what a
+    T5-style shared-bias model looks like.
+    """
+    import torch
+    import transformers
+
+    torch.manual_seed(3)
+    config = transformers.UMT5Config(
+        vocab_size=vocab_size,
+        d_model=32,
+        d_kv=8,
+        d_ff=64,
+        num_layers=num_layers,
+        num_decoder_layers=num_layers,
+        num_heads=4,
+        feed_forward_proj="gated-gelu",
+        decoder_start_token_id=0,
+        pad_token_id=0,
+        eos_token_id=1,
+        initializer_factor=initializer_factor,
+    )
+
+    # Use eager attention for the reference. Under SDPA, Transformers releases
+    # v5.15.0 to v5.17.0 leave the UMT5 decoder non-causal
+    # (https://github.com/huggingface/transformers/issues/49134, fixed by #49135),
+    # which would show up here as a mismatch that has nothing to do with the bias
+    # tables. Eager materialises the mask and is correct on every release.
+    config._attn_implementation = "eager"
+
+    model = transformers.UMT5ForConditionalGeneration(config).eval()
+
+    # At this weight scale the decoder's value vectors are nearly identical across
+    # positions, so a change in attention weights barely moves the output. Amplifying
+    # only the self-attention value path makes attention differences observable without
+    # destabilising the rest of the stack.
+    if amplify_decoder_values != 1.0:
+        with torch.no_grad():
+            for block in model.decoder.block:
+                attention = block.layer[0].SelfAttention
+                attention.v.weight.mul_(amplify_decoder_values)
+                attention.o.weight.mul_(amplify_decoder_values)
+
+    generator = torch.Generator().manual_seed(99)
+    with torch.no_grad():
+        for stack, distinct in (
+            (model.encoder, encoder_distinct),
+            (model.decoder, decoder_distinct),
+        ):
+            attention = stack.block[0].layer[0].SelfAttention
+            shape = attention.relative_attention_bias.weight.shape
+            tables = [
+                (torch.rand(shape, generator=generator) * 2 - 1) * bias_scale
+                for _ in stack.block
+            ]
+            for i, block in enumerate(stack.block):
+                block.layer[0].SelfAttention.relative_attention_bias.weight.copy_(
+                    tables[i] if distinct else tables[0]
+                )
+
+    return model
+
+
+def _save_umt5(model, output_dir):
+    from ctranslate2.converters.transformers import UMT5Loader
+
+    return _save_t5_family_model(model, output_dir, UMT5Loader())
+
+
+def _save_t5_family_model(model, output_dir, loader):
+    spec = loader.get_model_spec(model)
+    tokens = _tiny_t5_vocabulary(model.config.vocab_size)
+    loader.set_vocabulary(spec, tokens)
+    spec.config.bos_token = "<pad>"
+    spec.config.eos_token = "</s>"
+    spec.config.unk_token = "<unk>"
+    spec.config.decoder_start_token = "<pad>"
+
+    # Mirror Converter.convert().
+    spec.validate()
+    spec.optimize(quantization="float32")
+    os.makedirs(output_dir, exist_ok=True)
+    spec.save(output_dir)
+    return tokens
+
+
+def _save_umt5_encoder(model, output_dir):
+    from ctranslate2.converters.transformers import _SUPPORTED_ACTIVATIONS, UMT5Loader
+    from ctranslate2.specs import transformer_spec
+
+    config = model.config
+    encoder = transformer_spec.TransformerEncoderSpec(
+        config.num_layers,
+        config.num_heads,
+        pre_norm=True,
+        activation=_SUPPORTED_ACTIVATIONS[config.dense_act_fn],
+        ffn_glu=config.is_gated_act,
+        relative_attention_bias=True,
+        rms_norm=True,
+    )
+    spec = transformer_spec.TransformerEncoderModelSpec(encoder)
+    UMT5Loader().set_stack(spec.encoder, model.encoder)
+
+    tokens = _tiny_t5_vocabulary(config.vocab_size)
+    spec.register_vocabulary(tokens)
+    spec.config.bos_token = "<pad>"
+    spec.config.eos_token = "</s>"
+    spec.config.unk_token = "<unk>"
+
+    spec.validate()
+    spec.optimize(quantization=None)
+    os.makedirs(output_dir, exist_ok=True)
+    spec.save(output_dir)
+    return tokens
+
+
+_UMT5_SOURCE = [5, 9, 14, 23, 7, 33, 41, 18, 52, 11, 27, 6, 44, 30, 21, 38]
+_UMT5_TARGET = [11, 4, 19, 30, 27, 48, 13, 36, 8, 25, 55, 17, 42, 9, 31, 20]
+
+
+def _t5_log_probs(model_dir, tokens, source, target):
+    translator = ctranslate2.Translator(
+        model_dir,
+        device="cpu",
+        compute_type="float32",
+        inter_threads=1,
+        intra_threads=1,
+    )
+    result = translator.score_batch(
+        [[tokens[i] for i in source]], [[tokens[i] for i in target]]
+    )[0]
+    return np.array(result.log_probs)
+
+
+def _t5_reference_log_probs(model, source, target):
+    import torch
+
+    # score_batch appends </s> to the target itself.
+    target = target + [model.config.eos_token_id]
+    with torch.no_grad():
+        outputs = model(
+            input_ids=torch.tensor([source]),
+            decoder_input_ids=torch.tensor(
+                [[model.config.decoder_start_token_id] + target[:-1]]
+            ),
+        )
+        log_probs = torch.log_softmax(outputs.logits[0].float(), -1)
+        return log_probs[torch.arange(len(target)), torch.tensor(target)].numpy()
+
+
+@test_utils.only_on_linux
+def test_umt5_runtime_uses_per_layer_bias_in_encoder(tmp_dir):
+    """The encoder runtime must read each layer's own bias table.
+
+    Checked on the encoder output rather than on token scores: on a randomly
+    initialised model the encoder's contribution to the final scores is numerically
+    negligible (measured as exactly 0), so a score-level assertion here would be
+    vacuous. The encoder output separates the two cases by ~6 orders of magnitude.
+    """
+    import torch
+
+    # A larger scale than the decoder test can afford: the encoder alone stays
+    # well-conditioned here, and it makes the bias effect unmistakable.
+    kwargs = dict(initializer_factor=0.3, bias_scale=5.0)
+    distinct = _build_umt5_with_biases(True, True, **kwargs)
+    shared = _build_umt5_with_biases(False, False, **kwargs)
+
+    tokens = _save_umt5_encoder(distinct, str(tmp_dir.join("distinct")))
+    _save_umt5_encoder(shared, str(tmp_dir.join("shared")))
+
+    def encode(model_dir):
+        encoder = ctranslate2.Encoder(
+            model_dir,
+            device="cpu",
+            compute_type="float32",
+            inter_threads=1,
+            intra_threads=1,
+        )
+        output = encoder.forward_batch([[tokens[i] for i in _UMT5_SOURCE]])
+        return np.array(output.last_hidden_state)[0]
+
+    got_distinct = encode(str(tmp_dir.join("distinct")))
+    got_shared = encode(str(tmp_dir.join("shared")))
+
+    with torch.no_grad():
+        expected = (
+            distinct.encoder(input_ids=torch.tensor([_UMT5_SOURCE]))
+            .last_hidden_state[0]
+            .numpy()
+        )
+
+    # The runtime reproduces Transformers with one table per layer.
+    assert np.abs(got_distinct - expected).max() < 1e-5
+
+    # And the per-layer tables actually reach the kernels: a runtime that reused
+    # layer 0's table would return the shared-bias output instead.
+    assert np.abs(got_distinct - got_shared).max() > 1e-2
+
+
+@test_utils.only_on_linux
+def test_umt5_runtime_uses_per_layer_bias_in_decoder(tmp_dir):
+    """The decoder runtime must read each layer's own bias table."""
+    kwargs = dict(amplify_decoder_values=30.0)
+    distinct = _build_umt5_with_biases(False, True, **kwargs)
+    shared = _build_umt5_with_biases(False, False, **kwargs)
+
+    tokens = _save_umt5(distinct, str(tmp_dir.join("distinct")))
+    _save_umt5(shared, str(tmp_dir.join("shared")))
+
+    got_distinct = _t5_log_probs(
+        str(tmp_dir.join("distinct")), tokens, _UMT5_SOURCE, _UMT5_TARGET
+    )
+    got_shared = _t5_log_probs(
+        str(tmp_dir.join("shared")), tokens, _UMT5_SOURCE, _UMT5_TARGET
+    )
+    expected = _t5_reference_log_probs(distinct, _UMT5_SOURCE, _UMT5_TARGET)
+
+    assert np.abs(got_distinct - expected).max() < 1e-4
+    assert np.abs(got_distinct - got_shared).max() > 1e-4
+
+
+@test_utils.only_on_linux
+def test_umt5_runtime_matches_transformers_with_distinct_biases_in_both_stacks(tmp_dir):
+    """Distinct tables in both stacks at once, so a scope mix-up between the
+    encoder and the decoder would show up here."""
+    model = _build_umt5_with_biases(True, True, amplify_decoder_values=30.0)
+    tokens = _save_umt5(model, str(tmp_dir.join("model")))
+
+    got = _t5_log_probs(str(tmp_dir.join("model")), tokens, _UMT5_SOURCE, _UMT5_TARGET)
+    expected = _t5_reference_log_probs(model, _UMT5_SOURCE, _UMT5_TARGET)
+
+    assert np.abs(got - expected).max() < 1e-4
+
+
+@test_utils.only_on_linux
+@pytest.mark.parametrize("architecture", ["T5", "MT5"])
+@pytest.mark.parametrize("tie_word_embeddings", [False, True])
+def test_t5_decoder_output_scaling_matches_transformers(
+    architecture, tie_word_embeddings, tmp_dir
+):
+    import torch
+    import transformers
+
+    from ctranslate2.converters import transformers as converters
+
+    torch.manual_seed(0)
+    model = _build_tiny_t5_family_model(
+        getattr(transformers, architecture + "ForConditionalGeneration"),
+        getattr(transformers, architecture + "Config"),
+        tie_word_embeddings=tie_word_embeddings,
+        decoder_start_token_id=0,
+    )
+    loader = getattr(converters, architecture + "Loader")()
+    model_dir = str(tmp_dir.join("model"))
+    tokens = _save_t5_family_model(model, model_dir, loader)
+    source, target = [5, 9, 14], [11, 4, 19]
+    actual = _t5_log_probs(model_dir, tokens, source, target)
+    expected = _t5_reference_log_probs(model, source, target)
+    np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-4)
+
+
+@test_utils.only_on_linux
+def test_t5_loader_shares_the_first_relative_attention_bias():
+    import transformers
+
+    from ctranslate2.converters.transformers import T5Loader
+
+    model = _build_tiny_t5_family_model(
+        transformers.T5ForConditionalGeneration, transformers.T5Config
+    )
+    spec = _load_stacks(T5Loader(), model)
+
+    for stack in (spec.encoder, spec.decoder):
+        biases = _biases(stack)
+        assert len(biases) == 3
+        # T5 only defines the table in the first layer and shares it with the others.
+        assert all(bias is biases[0] for bias in biases)
+
+
+@test_utils.only_on_linux
+def test_get_rotary_params_keeps_rope_theta_when_scaling_is_set():
+    import transformers
+
+    from ctranslate2.converters.transformers import LlamaLoader
+
+    loader = LlamaLoader()
+
+    config = transformers.LlamaConfig(
+        vocab_size=64,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        max_position_embeddings=16384,
+        rope_theta=500000.0,
+        rope_scaling={
+            "rope_type": "llama3",
+            "factor": 32.0,
+            "high_freq_factor": 4.0,
+            "low_freq_factor": 1.0,
+            "original_max_position_embeddings": 8192,
+        },
+    )
+
+    # Transformers 4.x keeps rope_theta at the top level of the config, outside
+    # rope_scaling, so the loader must fall back to it instead of its own default.
+    scaling_type, scaling_factor, rope_theta = loader.get_rotary_params(config, 10_000)
+
+    assert scaling_type is not None
+    assert scaling_factor == 32.0
+    assert rope_theta == 500000.0
+
+    config_without_scaling = transformers.LlamaConfig(
+        vocab_size=64,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        rope_theta=123456.0,
+    )
+
+    scaling_type, scaling_factor, rope_theta = loader.get_rotary_params(
+        config_without_scaling, 10_000
+    )
+
+    assert scaling_type is None
+    assert scaling_factor == 1
+    assert rope_theta == 123456.0

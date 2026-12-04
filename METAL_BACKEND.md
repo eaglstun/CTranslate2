@@ -64,6 +64,14 @@ Non-obvious flags (defaults fail on Apple Silicon):
 
 `WITH_METAL` is mutually exclusive with `WITH_CUDA`/`WITH_HIP` and requires arm64.
 
+After the upstream integration (2026-12-03), `WITH_MPS` enables upstream's separate
+`Device::MPS` backend (`device="mps"`). It can be built alongside this fork's
+`WITH_METAL` / `Device::METAL` (`device="metal"`); the allocators and queues remain
+separate. The fork keeps its existing `device="auto"` behavior: select Metal when
+available in a Metal-enabled build. MPS remains explicitly selected. CPU INT8
+validation additionally requires an INT8 backend such as `-DWITH_RUY=ON`.
+
+
 ## Design
 
 ### Memory: a shared-buffer allocator with an offset-aware side table
