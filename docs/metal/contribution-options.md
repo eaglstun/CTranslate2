@@ -1,12 +1,53 @@
 # Metal Backend — Open Follow-ups
 
-The fork-vs-upstream question is settled: the Metal backend lives as a **public fork**,
-rebased on upstream, PR'd into the fork's own `main` (the architecturally correct home
-for a separate GPU backend). What remains are two open, optional follow-ups — neither
-blocks anything.
+Prepared upstream contributions and optional writeup/discussion follow-ups live here.
+The fork's ranked engineering backlog lives in
+[`METAL_NEXT_STEPS.md`](../../METAL_NEXT_STEPS.md).
 
-Status refreshed 2026-08-28 after M18. These remain optional non-engine follow-ups; the
-ranked engineering backlog lives in [`METAL_NEXT_STEPS.md`](../../METAL_NEXT_STEPS.md).
+## Prepared contribution: upstream PR #2163 cache-reordering coverage
+
+**Handoff recorded 2026-12-03. Ready locally; not pushed or submitted as a PR.**
+
+- Branch: `tests/mps-kv-beam-reorder-2163`
+- Commit: `fc434621` — `Test MPS beam cache reordering across spare capacity and growth`
+- Base: upstream [PR #2163](https://github.com/OpenNMT/CTranslate2/pull/2163),
+  exact head `1c98da4ba20920fc0aa67d6f45eb9039a6754b21`. This contribution depends on
+  that draft PR's MPS cache implementation; it is not based directly on upstream master.
+- Existing worktree: `/private/tmp/ct2-pr2163`. The local Git branch and commit are
+  the durable recovery points; do not depend on temporary worktree or log files surviving.
+- Already published: [profiling report and synthetic reproduction](https://github.com/OpenNMT/CTranslate2/pull/2163#issuecomment-7402134871).
+
+The commit adds 10 download-free cases in `tests/mps_flash_attention_test.cc`.
+They exercise the production `Decoder::update_state` path with duplicated/reordered
+beams, poisoned spare capacity, distinct subsequent appends, and cache growth across
+512 positions. Formats: FP16, BF16, packed INT4/INT5/INT8. Host references independently
+check live K/V history and attention; padding contents are deliberately not contractual.
+
+It also adds `benchmark_mps kv-beam-reorder` and reproduction instructions in
+`docs/mps_decoder_inference.md`. The benchmark measures both K and V gathers for
+five beams, 20 heads, depth 64, and several live lengths/reserved capacities. Each
+shape has seven trials of 50 samples after warm-up, reporting median/min/max.
+Tightly sized storage is a reference layout, not a shipped live-prefix optimization.
+
+Validation on M4 Max, 64 GiB, macOS 27.2.1, Release MPS/Accelerate/Ruy:
+**654 native tests passed, 28 skipped**. Deliberately skipping key-cache beam reordering
+made the new test fail; the production source was restored. No production runtime
+change is included. AI assistance is disclosed in the commit message.
+
+**Next action:** check the author's response on #2163 and coordinate sharing this
+coverage/benchmark commit. If the PR has moved, adapt and rerun against its new head.
+A later optimization should avoid gathering unused cache capacity while preserving
+room for appends. The earlier 512-to-128 allocation-block change was a diagnostic
+probe only, not an approved general solution.
+
+Recovery and inspection:
+
+```bash
+git show --stat fc434621
+git diff 1c98da4b..tests/mps-kv-beam-reorder-2163 -- tests/ docs/mps_decoder_inference.md
+```
+
+The two optional follow-ups below were last reviewed after M18 on 2026-08-28.
 
 ## 1. Deep-dive writeup (portfolio value)
 
