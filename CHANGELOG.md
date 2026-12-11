@@ -13,6 +13,21 @@
 * **Bumped the `spdlog` submodule v1.10.0 → v1.17.0** (bundled `fmt` 8.x → 12.1). No source changes required — CT2's logging call sites use only literal format strings with trivial argument types, so `fmt` 12's compile-time format checking passes as-is. Verified with a full `-DWITH_METAL=ON` Apple Silicon build: `libctranslate2.dylib`, `ctranslate2_test`, and `benchmark_ops` all link clean.
 * Revert the Apple Silicon Ruy default of one CPU thread (#2063): on an M4 Max it made int8 CPU inference 1.4–2.6× slower (Ruy scales with `intra_threads`), so the automatic default is back to `min(4, cores)`
 
+## [v4.9.2](https://github.com/OpenNMT/CTranslate2/releases/tag/v4.9.2) (2026-12-04)
+
+### Fixes and improvements
+
+* Fix T5Gemma conversion scales and output projections (#2174) by [@TBO22](https://github.com/TBO22)
+* Keep the model's `rope_theta` when RoPE scaling is set (#2173) by [@kyo-zzz](https://github.com/kyo-zzz)
+* Fix INT8 tensor-parallel inference on packed inputs (#2185) by [@jordimas](https://github.com/jordimas)
+* Avoid synchronizing the CUDA stream after tensor-parallel collectives (#2177) by [@hellomiku831](https://github.com/hellomiku831)
+* Fix NCCL cleanup during tensor-parallel shutdown (#2187) by [@jordimas](https://github.com/jordimas)
+* Use the native vector floor in the AArch64 NEON `exp` (#2186) by [@jordimas](https://github.com/jordimas)
+* Share overlap helpers across ops and Drama layers (#2180) by [@jordimas](https://github.com/jordimas)
+* Add the Generator task to the release gates (#2178) by [@jordimas](https://github.com/jordimas)
+* Skip the Whisper `flash_attention` test on ROCm builds (#2184) by [@chsu-amd](https://github.com/chsu-amd)
+* Add Gemma 2/3 converter regression coverage (#2188) by [@eaglstun](https://github.com/eaglstun)
+
 ## [v4.9.1](https://github.com/OpenNMT/CTranslate2/releases/tag/v4.9.1) (2026-11-22)
 
 ### New features

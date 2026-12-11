@@ -9,8 +9,8 @@ It runs models on its own custom engine. The engine uses tricks like weight quan
 These model types are supported:
 
 * Encoder-decoder models: Transformer base/big, M2M-100, NLLB, BART, mBART, Pegasus, T5, UMT5, Whisper, T5Gemma, T5Gemma2, MADLAD-400
-* Decoder-only models: GPT-2, GPT-J, GPT-NeoX, OPT, BLOOM, MPT, Llama, Mistral, Gemma, CodeGen, GPTBigCode, Falcon, Qwen2
-* Encoder-only models: BERT, DistilBERT, XLM-RoBERTa
+* Decoder-only models: GPT-2, GPT-J, GPT-NeoX, OPT, BLOOM, MPT, Llama, Mistral, Gemma 1, Gemma 2 (Tower-Plus), Gemma 3 (TranslateGemma), Gemma 4, CodeGen, GPTBigCode, Falcon, Phi-3, Phi-4, Qwen2, Qwen3 (Marco-MT)
+* Encoder-only models: BERT, DistilBERT, XLM-RoBERTa, RoBERTa, CamemBERT
 * Text-to-speech (TTS) models: Drama 3 (experimental)
 
 Before you can run a model, you convert it to an optimized format. The library ships converters for several frameworks:
