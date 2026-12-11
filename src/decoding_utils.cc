@@ -1,6 +1,5 @@
 #include "ctranslate2/decoding_utils.h"
 
-#include <algorithm>
 #include <set>
 
 #include "ctranslate2/ops/ops.h"
@@ -26,12 +25,8 @@ namespace ctranslate2 {
     if (_logits_data)
       return;
 
-    if (_flat_indices.empty())
-      return;
-
-    std::sort(_flat_indices.begin(), _flat_indices.end());
-    _flat_indices.erase(std::unique(_flat_indices.begin(), _flat_indices.end()), _flat_indices.end());
-
+    // Indices are neither sorted nor deduplicated: a duplicate only writes the
+    // same value twice, which the fill kernels handle.
     const dim_t num_indices = _flat_indices.size();
     if (num_indices == 0)
       return;
