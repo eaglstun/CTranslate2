@@ -1,24 +1,12 @@
 ---
-title: "The DecoderState contract (state keys, lifecycle, who creates and reorders what)"
-summary: >-
-  Documents the DecoderState contract, the unordered_map<string, StorageView>
-  carrying the KV cache and encoder memory across decode steps, and the
-  layers::Decoder base surface (initial_state, the greedy/beam update_state
-  overloads, replicate_state, and batch_size = state.begin()->second.dim(0)).
-  Details who creates each key: TransformerDecoder::initial_state makes per-
-  layer self_keys_<i>/self_values_<i> and (with encoder attention)
-  memory_keys_<i>/memory_values_<i>, all starting empty as the first-step
-  signal, while the model adds the memory and memory_lengths encoder handoff.
-  Explains the cross-attention lifecycle where memory is read only at step<=0,
-  projected once into per-layer caches, then erased, and the beam interplay
-  where memory K/V are not replicated per beam so self_* entries have
-  dim0=batch*beam while memory_* keep dim0=batch. Covers the Gather
-  reordering/shrinking contract (dim 0 must be batch and tolerate arbitrary
-  gather between steps), cache shapes and dtype (output_type, fp16 for
-  int8_float16 models since int8 touches only weights), DecoderStateCache for
-  static_prompt caching, and that no Metal-specific state code is needed.
-semantic_id: "yx8w9ojKr22bcy1dwNRpPIcepyuTzasCChVmD-SV5sYOD1kF_6fkSq04fokXr8YeBi4Issf5jY5evSTrTvg9oQ"
+topic_id: "v2:BMNM"
+topic_path: "ct2-internals/decoding-loop"
+semantic_id: "Idvj84jMzyOYIiVcwcR07N_SqjtzwAAH"
+related_ids:
+  - "gxL2cgiEDyocIwXM0Ow4DP8QoDs3oAAC"
+  - "MxbG85jkpyIWYwXF8cw83J-Hqj3nwAAF"
 ---
+# The DecoderState contract (state keys, lifecycle, who creates and reorders what)
 
 CT2-architecture reference: `DecoderState` — the string→tensor map that carries the KV
 cache and encoder memory across decode steps. This is the _contract_ (keys, ownership,
@@ -27,7 +15,7 @@ loop that calls `update_state` is `decoding-loop-and-beam-search.md` (cross-refs
 
 Source: `include/ctranslate2/layers/decoder.h`, `src/layers/decoder.cc`,
 `src/layers/transformer.cc`, `src/layers/attention.cc`, plus the three model families in
-`src/models/`. Line numbers verified by read on 2026-06-11 — re-grep symbols before acting.
+`src/models/`. Line numbers verified 2026-12-11 against 9368204c — re-grep symbols before acting.
 
 ## The type and the base-class surface
 
@@ -45,24 +33,24 @@ entry's dim 0 is the (flattened batch×beam) batch.
 
 ## The keys — who creates them, who fills them
 
-**`TransformerDecoder::initial_state`** (`layers/transformer.cc:540-561`) creates, per
+**`TransformerDecoder::initial_state`** (`layers/transformer.cc:571-592`) creates, per
 layer `i`:
 
 - `self_keys_<i>` / `self_values_<i>` — the self-attention KV cache;
 - `memory_keys_<i>` / `memory_values_<i>` — the _projected_ encoder-memory K/V, only when
   `_with_encoder_attention`.
 
-All start **empty** — `StorageView(dtype, _device)` with `dtype = output_type()` (`:547`)
+All start **empty** — `StorageView(dtype, _device)` with `dtype = output_type()` (`:578`)
 and the decoder's device. Empty-ness is the "first step" signal: self-attention moves its
-first projection into the cache when `cached_keys->empty()` (`attention.cc:533`+, see
+first projection into the cache when `cached_keys->empty()` (`attention.cc:945-947`, see
 `attention-and-kv-cache.md`). With `iterative_decoding=false` the state is **empty `{}`**
-— used for teacher-forced full-sequence forwards (scoring: `language_model.cc:120`,
-`sequence_to_sequence.cc:251`, `models/whisper.cc:474`), where no cache is wanted.
+— used for teacher-forced full-sequence forwards (scoring: `language_model.cc:125` `DecoderReplica::run_scoring`,
+`sequence_to_sequence.cc:251`, `models/whisper.cc:488` `align`), where no cache is wanted.
 
 **The model adds the encoder handoff** on top (not `initial_state`'s job):
 
 - `memory` — encoder output `[batch, src_time, d_model]`
-  (`sequence_to_sequence.cc:252`, `models/whisper.cc:252,475,606`);
+  (`sequence_to_sequence.cc:252`, `models/whisper.cc:252,489,631`);
 - `memory_lengths` — int32 source lengths (`sequence_to_sequence.cc:253`). Whisper sets
   no `memory_lengths` (fixed 1500-frame encoder output).
 
@@ -71,23 +59,29 @@ Decoder-only LMs have neither: their state is exactly `self_keys_*`/`self_values
 ## Lifecycle of the cross-attention entries
 
 `TransformerDecoder::decode` reads `state.at("memory")` **only at `step <= 0`**
-(`layers/transformer.cc:708-715`). Each layer's cross-attention projects memory → K/V
-once, on the empty-cache check in `process_cross_attention` (`attention.cc:368`, fill at
-`:383-423`), into `memory_keys_<i>`/`memory_values_<i>`. After the first step the raw
+(`layers/transformer.cc:739-746`). Each layer's cross-attention projects memory → K/V
+once, on the empty-cache check in `process_cross_attention` (`attention.cc:525`, fill at
+`:542-584`), into `memory_keys_<i>`/`memory_values_<i>`. After the first step the raw
 memory is dead weight, so:
 
 ```cpp
-// layers/transformer.cc:822-825
+// layers/transformer.cc:854-857
 if (step == 0)
   state.erase("memory");   // projections were cached in the first step
 ```
 
-`memory_lengths` survives (the mask is rebuilt per step, `:717-727`). Beam interplay:
+`memory_lengths` survives (the mask is rebuilt per step, `:748-758`). Beam interplay:
 memory K/V are **not** replicated per beam — `TransformerDecoder::replicate_state(name)`
-returns false for `memory*` keys (`layers/transformer.cc:563-566`), and cross-attention
-derives `beam_size = queries.dim(0) / cached_keys->dim(0)` instead (`attention.cc:433-434`).
+returns false for `memory*` keys (`layers/transformer.cc:594-597`), and cross-attention
+derives `beam_size = queries_proj.dim(0) / cached_keys->dim(0)` instead (`attention.cc:592-593`).
 So in a beam search, `self_*` entries have dim 0 = `batch*beam` while `memory_*` keep
-dim 0 = `batch`.
+dim 0 = `batch`. Two consumers of that batch-sized memory: on `Device::MPS` the fused
+cross-attention may keep queries in an interleaved `[batch, beam, …]` layout instead of
+expanding K/V (`use_interleaved_beam_layout`, `attention.cc:595-604,649-663`;
+`FusedAttention::supports_interleaved_queries` is false on CPU/CUDA/METAL,
+`src/ops/fused_attention.cc:61`), and T5Gemma2's merged self+cross attention
+(`MultiHeadAttention::forward_merged`) replicates the cached memory K/V per beam inside
+the op each step (`attention.cc:1153-1159`) — the state entries stay batch-sized either way.
 
 ## Reordering and shrinking (the Gather contract)
 
@@ -100,12 +94,14 @@ The search loop calls (mechanics in `decoding-loop-and-beam-search.md`):
 
 Contract for any new state entry: dim 0 must be the batch dim, and it must tolerate
 arbitrary gather/shrink between steps. Keys are looked up by exact name per layer at
-`layers/transformer.cc:760-767` — a typo'd key is a `std::out_of_range` from `state.at`.
+`layers/transformer.cc:791-798` — a typo'd key is a `std::out_of_range` from `state.at`.
 
 ## Shapes, dtype, device
 
 Self-attention caches are `[batch, num_heads_kv(replicated to num_heads), time, d_head]`
-growing on dim 2 — except the merged MQA layout caches on dim 1, and
+growing on dim 2 — except the merged MQA layout caches on dim 1, the fork's Metal fused
+QKV path keeps a capacity-strided cache whose dim 2 is a power-of-two _capacity_ ≥ 64,
+not the logical length (see the Metal bridge below), and
 `FlashMultiHeadAttention` uses `[batch, time, heads, d_head]` with `_cache_time_dim = 1`
 and 512-row preallocated chunks (`layers/flash_attention.cc:13,71-95`; see
 `flash-attention-integration.md`). Dtype is the decoder's `output_type()` — fp16 cache
@@ -115,7 +111,7 @@ decoder's; nothing in the contract is device-specific.
 ## Extras
 
 - **`DecoderStateCache`** (`decoder.h:102-109`, `decoder.cc:142-151`) — a mutex-guarded
-  prompt→state map used by `static_prompt` caching; `language_model.cc:135` `copy_state`
+  prompt→state map used by `static_prompt` caching; `language_model.cc:140` `copy_state`
   deep-copies a cached state into a fresh one per batch (details in
   `generator-and-language-model.md`).
 - Whisper reuses the plain `TransformerDecoder` state contract unchanged — its only
@@ -128,9 +124,15 @@ decoder's; nothing in the contract is device-specific.
 - State tensors live on `Device::METAL` as real `MTLBuffer`s (created empty by
   `initial_state`, first filled by the attention move/concat) — the cache stays
   GPU-resident across the whole decode.
-- Every lifecycle operation is an op that already has a Metal route: the per-step growth
-  is `Concat`, reorder/shrink is `Gather`, beam replication is `Tile` — no
-  state-specific Metal code exists or is needed.
+- Reorder/shrink is `Gather` and beam replication is `Tile`, both with Metal routes. The
+  per-step growth is **not** always `Concat` on Metal: when the fused QKV post-processing
+  applies (rotary, no norms/relative bias/padder, fp32/fp16, step length 1), attention
+  writes into a **capacity-strided** cache `[batch, heads, capacity, d_head]` via
+  `metal::qkv_post`, doubling capacity (min 64) when full and skipping the generic Concat
+  (`can_fuse_qkv_post` / `capacity_strided_cache`, `attention.cc:687-770,945`).
+  Consequence for the contract: `cached_keys->dim(2)` can exceed the logical length
+  (`offset`), so nothing may infer sequence length from cache shape on Metal.
+  `CT2_NO_METAL_QKV_FUSION=1` restores the Concat path. Gather on dim 0 is unaffected.
 - The dtype rule matters for int8: caches are fp16/fp32 activations, so int8 quantization
   never touches `DecoderState` — only weights. RSS wins from int8 come from weights, not
   the KV cache.

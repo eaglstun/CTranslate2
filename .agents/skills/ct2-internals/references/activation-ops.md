@@ -1,20 +1,13 @@
 ---
-title: "Activation Ops"
-summary: >-
-  CT2's ActivationType enum (ReLU, GELUTanh, Swish, GELU, GELUSigmoid, Tanh,
-  Sigmoid — fixed integer order, reused as raw kernel selectors) and the
-  concrete ops it maps to via get_activation_op, where all three GELU variants
-  are one GELU op parameterized by Approximation. It gives the exact CPU
-  vectorized formulas from src/cpu/kernels.cc (erf GELU, tanh-approx with the
-  sqrt(2/pi) constant, sigmoid quick_gelu with 1.702, SiLU/Swish) and
-  documents the three fusion application sites — the Gemm epilogue
-  apply_bias_and_activation, Dequantize::dequantize_gemm_output, and the
-  FeedForwardNetwork's first linear (with the SwiGLU/GeGLU gate via Mul). It
-  maps HF activation names per model family (BERT/Whisper erf-GELU, Gemma2
-  GELUTanh+GeGLU, llama Swish) and notes the Metal tanh-overflow NaN clamp to
-  [-15,15] that fixed the Gemma2 pad-collapse bug.
-semantic_id: "y17S9ovnmm2T0-l9xvkrHIcAo2mTyqsxDxf0Dpid4NYiAXgX_L8rHwU7WgUvy3d7pC0s-876jY5-5Zy_BrLtoQ"
+topic_id: "v2:BHHC"
+topic_path: "ct2-internals/core-compute"
+semantic_id: "C5pC6IblhrbZduwUkGclybuSvKHHsAAG"
+related_ids:
+  - "Sxrn4J6EGuTZIt21l20t3bc44annwAAL"
+  - "IVLTyoiEBuS8Iw2IWE5tzLMxpznH4AAL"
 ---
+
+# Activation Ops
 
 `ActivationType`, the concrete activation ops it maps to, the exact formulas, and the three
 places activations get _applied_ (gemm epilogue, dequantize gemm-output, FFN) — the plumbing
@@ -72,39 +65,47 @@ An activation is almost never a free-standing graph node; it rides as a `const A
 parameter on the producing op, so backends can fuse it:
 
 1. **GEMM epilogue** — `apply_bias_and_activation(x, bias, activation_type, residual, axis)`
-   (`src/ops/gemm.cc:16-30`) is called **unconditionally** at the end of `Gemm::operator()`
-   (`src/ops/gemm.cc:150`). With a bias it builds a `BiasAdd` carrying the activation (one fused
+   (`src/ops/gemm.cc:16-30`) is called at the end of `Gemm::operator()`
+   (`src/ops/gemm.cc:224`). With a bias it builds a `BiasAdd` carrying the activation (one fused
    bias+residual+activation pass); without one it applies `Add` (residual) then
-   `get_activation_op(...)` in place.
+   `get_activation_op(...)` in place. It is skipped only when a backend's
+   `try_compute_with_epilogue<D>` already fused everything into the GEMM and returned early
+   (`src/ops/gemm.cc:168-178`) — today only `Device::MPS` fp16 does (`src/ops/gemm_mps.mm:11-90`,
+   activation passed as `mps::activation_code(_activation_type)`).
 2. **Dequantize gemm-output form** — when the linear layer is quantized, bias+activation move
    onto `Dequantize::dequantize_gemm_output` instead: `src/ops/dequantize_cpu.cc:66,83,98`.
    The fast `!transpose_a && transpose_b` path fuses scale\*dequant+bias+activation per row in
    one kernel (`src/cpu/kernels.cc:703-709` selects `gelu_func`/`gelu_tanh_func`/… inside
-   `dequantize_gemm_output_row`). See `quantization-scheme-and-ops.md`.
+   `dequantize_gemm_output_row`). See `quantization-scheme-and-ops.md`. On MPS fp16, quantized
+   `Dense` first tries `Gemm::try_weight_only_int8(..., _activation_type, bias, residual)`
+   (`src/layers/common.cc:360-369`), which applies the activation in its own fused epilogue
+   (`src/ops/gemm_mps.mm:96-131`).
 3. **FFN** — `FeedForwardNetwork` stores `_activation_type` and hands a pointer to its first
    linear: `_ff1(model, scope + "/linear_0", &_activation_type)`
    (`src/layers/transformer.cc:14-15`), so the activation is computed inside the `_ff1` GEMM/
    dequantize epilogue. For GLU variants (SwiGLU/GeGLU) the gate path `linear_0_noact` has no
    activation and is combined by `ops::Mul()` (`src/layers/transformer.cc:33-37`).
 4. **Conv1D** also applies its activation through the same helper
-   (`src/ops/conv1d_cpu.cc:138`).
+   (`src/ops/conv1d_cpu.cc:135`).
 
 ## 4. Which models use which
 
 Converter mapping from HF activation names: `_SUPPORTED_ACTIVATIONS`
-(`python/ctranslate2/converters/transformers.py:30-41`): `gelu`/`gelu_python` → GELU,
+(`python/ctranslate2/converters/transformers.py:35-46`): `gelu`/`gelu_python` → GELU,
 `gelu_fast`/`gelu_new`/`gelu_pytorch_tanh` → GELUTanh, `quick_gelu` → GELUSigmoid,
 `relu` → RELU, `silu`/`swish` → SWISH.
 
 - **GELU (erf)**: BERT/BART/Whisper (activation read from the HF config, which says `gelu`).
-- **GELUTanh**: Gemma2 — its loader defaults `hidden_activation` to `"gelu_pytorch_tanh"` and
-  picks GELUTanh unless the config says plain `gelu` (`transformers.py:1594` +
-  ~20 lines below; same pattern in Gemma3 around `transformers.py:1915-1923`), combined with
+- **GELUTanh**: the Gemma family — `Gemma2Loader` (`transformers.py:2234`) defaults
+  `hidden_activation` to `"gelu_pytorch_tanh"` (`:2248`) and picks GELUTanh unless the config
+  says plain `gelu` (`:2254-2258`); same pattern in `GemmaLoader` (`:2152`), `Gemma3Loader`
+  (`:2520`, `:2582-2585`) and `Gemma4Loader` (`:2786`, `:2843-2846`), combined with
   `ffn_glu=True` (GeGLU).
-- **Swish/SiLU**: the llama family — `LlamaLoader` hardcodes `Activation.SWISH` with
-  `ffn_glu=True` (`transformers.py:1739` area); Mistral/Qwen-style loaders do the same.
-- **Tanh**: the BERT classification pooler (`pooling_activation=common_spec.Activation.Tanh`,
-  `transformers.py:3310`, default in `specs/transformer_spec.py:778`).
+- **Swish/SiLU**: the llama family — `LlamaLoader` (`transformers.py:2347`) hardcodes
+  `Activation.SWISH` with `ffn_glu=True` (`:2387-2389`); Mistral/Qwen-style loaders do the same.
+- **Tanh**: the BERT-style classification pooler (`pooling_activation=common_spec.Activation.Tanh`
+  in `BertLoader`, `transformers.py:4004`; also XLM-R/RoBERTa/CamemBERT at `:4090,4174,4258`),
+  default in `specs/transformer_spec.py:778`.
 - **GELUSigmoid**: HF `quick_gelu` and Marian's `"gelu"` (`converters/marian.py:14`).
 - **Sigmoid**: present in the enum for completeness/pooling options; no transformers-loader
   maps to it in this tree.
@@ -117,8 +118,12 @@ act)` before generic dispatch — `src/ops/gelu.cc:22-35` shows the int-code map
   (Tanh-approx → 1, Sigmoid-approx → 4, exact → 3), matching the `ActivationType` values.
 - The fused forms are also on GPU: `metal::bias_add` takes the activation code
   (`src/ops/bias_add.cc:25-43`) and the int8 path fuses it into `ct2_dequant_gemm_out_*`
-  (`src/metal/kernels/kernels_msl.h:720,732`).
+  (`src/metal/kernels/kernels_msl.h:1267,1279`); all of them share the int-code switch
+  `ct2_apply_activation` (`kernels_msl.h:1065-1077`).
 - Numerics gotcha: Metal `tanh()` overflows to NaN for large |x|; the MSL kernels clamp the
-  argument to [-15, 15] via `ct2_tanh_safe` (`kernels_msl.h:509-526`). This was the Gemma2
+  argument to [-15, 15] via `ct2_tanh_safe` (`kernels_msl.h:1056-1063`). This was the Gemma2
   `<pad>`-collapse bug — GELUTanh's cubic makes the argument huge in deep layers.
+- Contrast with upstream's `Device::MPS` backend (a real `DEVICE_CASE`): there the activation
+  ops need no routing — the generic dispatch lands in `primitives<Device::MPS>::{relu,gelu,
+gelu_tanh,gelu_sigmoid,sigmoid,swish,tanh}` (`src/mps/primitives.mm:610-695`).
 - Kernel-side details live in the apple-silicon skill (`math-functions-and-numeric-parity.md`).

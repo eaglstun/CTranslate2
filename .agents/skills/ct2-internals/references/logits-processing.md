@@ -1,22 +1,12 @@
 ---
-title: "Logits processing (LogitsProcessor, DisableTokens, Whisper's timestamp rules)"
-summary: >-
-  CT2's logit-manipulation machinery between the decoder forward and token
-  selection: the thin LogitsProcessor abstract class (apply with
-  step/logits/DisableTokens/sequences/batch_offset/prefix, plus apply_first
-  ordering and get_batch_index/get_sample_begin helpers), and the
-  DisableTokens collector that writes float lowest directly for CPU logits but
-  accumulates a sorted-unique flat-index list flushed by one indexed_fill for
-  non-CPU devices. It enumerates the concrete processors (RepetitionPenalty,
-  NoRepeatNgram, SuppressTokens, SuppressTokensBegin, SuppressSequences),
-  notes min_length is a separate apply_min_length free function, and gives the
-  make_logits_processors ordering. Whisper is the heaviest consumer:
-  suppress_tokens/suppress_blank map to disable_ids, GetNoSpeechProbs is a
-  read-only apply_first processor, and ApplyTimestampRules does real per-step
-  LogSoftMax tensor math. On Metal, DisableTokens takes the non-CPU
-  indexed_fill branch and ApplyTimestampRules upcasts fp16 log-probs to fp32.
-semantic_id: "yxy45gnrom2b8a1dzMkrnbcuIWuTwosDDhewGxyvRlYOr3kGr4-tXo8w2o0u461aiC2s0sxyrQ5-vdzXjrz9pQ"
+topic_id: "v2:BMIP"
+topic_path: "ct2-internals/decoding-loop"
+semantic_id: "IBrO0wnBIiMeIwXJuaYtnJ-D4Xl3wAAF"
+related_ids:
+  - "MxbG85jkpyIWYwXF8cw83J-Hqj3nwAAF"
+  - "JQ_KcQHpLSAUYA2NoeItrL_g7vj3AAAE"
 ---
+# Logits processing (LogitsProcessor, DisableTokens, Whisper's timestamp rules)
 
 CT2-architecture reference: the logit-manipulation machinery that runs between the
 decoder forward and token selection. The hook point is in the decode loop
@@ -24,11 +14,11 @@ decoder forward and token selection. The hook point is in the decode loop
 
 Source: `include/ctranslate2/decoding_utils.h`, `src/decoding_utils.cc`,
 `src/decoding.cc` (ordering + min_length), `src/models/whisper.cc` (the heavy consumer).
-Lines verified by read on 2026-06-11.
+Lines verified 2026-12-11 against 9368204c.
 
 ## The abstraction (it's real, but thin)
 
-`LogitsProcessor` (`decoding_utils.h:74-103`) is an abstract class with one method:
+`LogitsProcessor` (`decoding_utils.h:83-112`) is an abstract class with one method:
 
 ```cpp
 virtual void apply(dim_t step, StorageView& logits, DisableTokens& disable_tokens,
@@ -37,28 +27,31 @@ virtual void apply(dim_t step, StorageView& logits, DisableTokens& disable_token
                    const std::vector<std::vector<size_t>>* prefix) = 0;
 ```
 
-plus `apply_first()` (`:78`, default false) which only controls ordering, and two
-protected helpers: `get_batch_index` (`:90`, maps a beam-flattened row through
-`batch_offset` — needed because the batch shrinks) and `get_sample_begin` (`:97`, the
+plus `apply_first()` (`:87`, default false) which only controls ordering, and two
+protected helpers: `get_batch_index` (`:99`, maps a beam-flattened row through
+`batch_offset` — needed because the batch shrinks) and `get_sample_begin` (`:106`, the
 first non-prefix step for a row). `sequences` is `[batch(*beam), time]` int32 and is
-**only maintained when processors exist** (greedy: `decoding.cc:886-893`; beam:
-`alive_seq` is merged batch×beam before the processor loop, `:519-524`).
+**only maintained when processors exist** (greedy: `decoding.cc:903-910`; beam:
+`alive_seq` is merged batch×beam before the processor loop, `:518-524`).
 
 A processor can act two ways: mutate `logits` directly (RepetitionPenalty does), or
 register token bans on the shared **`DisableTokens`** collector.
 
 ## `DisableTokens` — batched masking, one fill at the end
 
-`decoding_utils.h:36-71` + `decoding_utils.cc:10-35`. Constructed per step around the
+`decoding_utils.h:37-80` + `decoding_utils.cc:10-35`. Constructed per step around the
 logits. `add(batch_id, token_id)`:
 
-- **CPU logits**: writes `float lowest` directly into the buffer (`decoding_utils.h:44-46`).
-- **non-CPU**: accumulates a _sorted unique_ flat-index list (`:48-53`); `apply()`
+- **bounds check first**: a `token_id` outside `[0, vocab)` throws `std::invalid_argument`
+  (`decoding_utils.h:44-48`) — bad user ids (`suppress_tokens`, `end_token`, a huge
+  `size_t` that wrapped negative) fail loudly instead of writing outside the logits.
+- **CPU logits**: writes `float lowest` directly into the buffer (`decoding_utils.h:52-54`).
+- **non-CPU**: accumulates a _sorted unique_ flat-index list (`:56-62`); `apply()`
   (`decoding_utils.cc:19-35`) then does one `primitives<D>::indexed_fill` with the index
   tensor moved to the device.
 
 The loop calls `disable_tokens.apply()` once after all processors
-(`decoding.cc:527`/`:866`), so N bans cost one kernel.
+(`decoding.cc:526`/`:883`), so N bans cost one kernel.
 
 ## What actually exists (real names)
 
@@ -82,7 +75,7 @@ All in `decoding_utils.cc`; the prompt-level names map 1:1 to options in
 (`decoding.cc:384-408`), run _before_ the processor loop, banning `end_ids` until the
 minimum (prefix-aware when `return_prefix` is false).
 
-## Ordering — `make_logits_processors` (`decoding.cc:1090-1120`)
+## Ordering — `make_logits_processors` (`decoding.cc:1108-1138`)
 
 1. user-supplied processors with `apply_first() == true`;
 2. `RepetitionPenalty`; 3. `NoRepeatNgram`; 4. `SuppressTokens`;
@@ -100,7 +93,7 @@ Whisper plugs in entirely through this machinery: `options.suppress_tokens` beco
 `GetNoSpeechProbs` (`:197+`) is a _read-only_ processor with `apply_first() = true`
 (`:209-211`) that softmaxes the first-step logits to extract P(no-speech).
 
-**`ApplyTimestampRules`** (`src/models/whisper.cc:731`, registered `:332-341`) is a model-local
+**`ApplyTimestampRules`** (`src/models/whisper.cc:756`, registered `:332-341`) is a model-local
 `LogitsProcessor` subclass and by far the heaviest processor: per step and per batch row
 it (a) always bans `<|notimestamps|>`; (b) at the sample start forces a timestamp and
 caps it at `max_initial_timestamp`; (c) enforces timestamps-in-pairs by inspecting the
@@ -119,7 +112,9 @@ does real tensor math every step rather than just registering bans.
   go through `primitives<D>::indexed_fill` — which the METAL dispatch case binds to the
   CPU primitive over unified memory. Correct, but it means logits must be coherent
   (flushed) before the write; the coherence point comes from the dispatch path
-  (`apple-silicon` skill, `dispatch-overlap-and-perf-model.md`).
+  (`apple-silicon` skill, `dispatch-overlap-and-perf-model.md`). Contrast upstream's
+  `Device::MPS`: a real `DEVICE_CASE`, so the same branch runs a GPU
+  `primitives<Device::MPS>::indexed_fill` (`src/mps/primitives.mm:126`).
 - Processors that read `sequences` (`NoRepeatNgram`, `SuppressSequences`,
   `ApplyTimestampRules`) do host-side pointer reads — free on unified memory.
 - `ApplyTimestampRules` carries an explicit Metal accommodation: fp16 log-probs are

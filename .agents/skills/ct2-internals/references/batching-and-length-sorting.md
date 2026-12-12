@@ -1,20 +1,12 @@
 ---
-title: "Batching & length sorting (rebatch_input, batch_type, Padder, order restoration)"
-summary: >-
-  How CT2 turns user inputs into padding-efficient batches and restores
-  original order, driven by rebatch_input in src/batch_reader.cc, which sorts
-  examples longest-to-shortest so similar lengths batch together and finished
-  rows drop off the array end during decode. Defines Example/Batch/BatchType
-  (Examples vs Tokens counting), the variable- vs fixed-increment fill
-  strategies, and the readers (TextLineReader, VectorReader,
-  ParallelBatchReader). Order restoration is free because
-  ReplicaPool::post_examples pre-creates one promise per example in input
-  order and moves them into batches by example_index. Details the Padder,
-  which removes padding around position-independent FFN/projection regions via
-  ops::Gather index maps, gated by allow_padding_removal (CPU always, GPU only
-  when compute_type is not FLOAT16), so Metal fp16 runs keep padded shapes.
-semantic_id: "yx644wvqo32Sw7x9hth_nYcoonuTxKuzDhV9mvS9Zs5uLrmO16cpXy84fskSx49oBw088sz5zY56vaS3BrLtoQ"
+topic_id: "v2:BCHM"
+topic_path: "ct2-internals/batching-ops"
+semantic_id: "Mxq-Y5rlAXE0C7xFtcR9jc4H8DimAAAO"
+related_ids:
+  - "MxbG85jkpyIWYwXF8cw83J-Hqj3nwAAF"
+  - "IBrO0wnBIiMeIwXJuaYtnJ-D4Xl3wAAF"
 ---
+# Batching & length sorting (rebatch_input, batch_type, Padder, order restoration)
 
 CT2-architecture reference: how user inputs become efficiently-shaped batches and how
 results come back in the original order. The driver is padding waste: a batch runs at the
@@ -24,7 +16,7 @@ it can't, removes the padding around the GEMM-heavy regions.
 Source: `include/ctranslate2/batch_reader.h`, `src/batch_reader.cc`,
 `include/ctranslate2/replica_pool.h`, `src/translator.cc`,
 `include/ctranslate2/padder.h`, `src/padder.cc`, `src/layers/transformer.cc`.
-Lines verified by read on 2026-06-11.
+Lines verified 2026-12-11 against 9368204c.
 
 ## The vocabulary: Example, Batch, BatchType
 
@@ -67,18 +59,18 @@ It then slices the sorted stream into `Batch`es via the fixed-increment fill, re
 ## The flow: ReplicaPool → translate_batch
 
 `Translator::translate_batch_async` (`src/translator.cc:16-21`) →
-`ReplicaPool::post_examples` (`replica_pool.h:173-189`):
+`ReplicaPool::post_examples` (`replica_pool.h:186-201`):
 
 1. one `std::promise`/`std::future` per example, **created in original input order**
-   (`:162-166`);
-2. `rebatch_input(examples, max_batch_size, batch_type)` (`:179`);
+   (`:174-178`);
+2. `rebatch_input(examples, max_batch_size, batch_type)` (`:191`);
 3. for each batch, the matching promises are _moved_ into the batch job by
-   `batch.example_index` (`:182-183`) and posted to a worker.
+   `batch.example_index` (`:194-195`) and posted to a worker.
 
 **Order restoration is therefore free**: no post-hoc unsort — each result fulfills the
 promise that already sits at its original index. The streaming variant
-`consume_batches` (`:191-226`) reads `read_batch_size` examples ahead (default
-`max_batch_size * 16`, `:210-211`) so the length sort sees a wide window, then pops
+`consume_batches` (`:204-238`) reads `read_batch_size` examples ahead (default
+`max_batch_size * 16`, `:222-223`) so the length sort sees a wide window, then pops
 futures FIFO into the result writer.
 
 ## The Padder — removing padding _inside_ the model
@@ -96,7 +88,7 @@ padding around position-independent regions (FFN/projections):
 
 Gate: `Padder::allow_padding_removal(device, compute_type)` (`padder.h:12-15`) — CPU
 always; **GPU only when compute_type ≠ FLOAT16**. Used by the encoder
-(`src/layers/transformer.cc:446-451`) and decoder prefill (`:663-712`, including a separate
+(`src/layers/transformer.cc:475-481`) and decoder prefill (`:694-743`, including a separate
 `memory_padder` for cross-attention memory). Attention itself re-adds padding around the
 score computation; the savings are in the linear layers.
 
@@ -107,7 +99,7 @@ score computation; the savings are in the linear layers.
 - Everything above is **host-side orchestration** — `rebatch_input`, the promise
   plumbing, and the Padder index-map construction are device-agnostic CPU code; the only
   device work is the Padder's `ops::Gather`, which has a Metal kernel
-  (`ct2_gather_bytes`, routed at `src/ops/gather.cc:90`).
+  (`ct2_gather_bytes`, routed at `src/ops/gather.cc:89`).
 - `allow_padding_removal` returns **false for fp16 on any non-CPU device** — so a Metal
   fp16 run keeps padded shapes through the encoder/prefill (the rule was written for CUDA
   Tensor-Core alignment but Metal inherits it). int8/fp32 Metal runs do get padding

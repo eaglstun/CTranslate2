@@ -1,24 +1,12 @@
 ---
-title: "Model import pipeline: specs & converters"
-summary: >-
-  Traces the device-agnostic model import pipeline: an external checkpoint
-  flows Converter._load -> ModelSpec (a declarative weight/layer tree) ->
-  validate/optimize/save -> CT2 model dir -> C++ create_model via ModelFactory
-  -> runnable Model. A LayerSpec is a FrozenAttr object whose non-underscore
-  attributes are weights (None required, ndarray/tensor, or the OPTIONAL
-  sentinel) or nested sub-specs, walked by visit_spec into scoped names like
-  encoder/layer_3/self_attention/linear_0/weight; validate() collects unset
-  attributes and normalizes types, optimize() runs _alias_variables dedup then
-  _quantize (quantizable when a sibling <name>_scale exists). Leaf specs
-  (LayerNormSpec, LinearSpec, EmbeddingsSpec, Conv1DSpec) mirror enums to C++
-  headers. Converters implement the one abstract _load, and in transformers.py
-  the ModelLoader/register_loader pattern moves weights via small set_*
-  helpers (set_layer_norm, set_linear, set_embeddings) by direct attribute
-  assignment. The serialized name string drives C++ construction through
-  register_model in model_factory.cc, and the doc ends with the three-step
-  checklist for adding an architecture (specs, converters, C++ loader).
-semantic_id: "y14iwo-Ot20S4f1dTtlLvKM8oWuRxqsBCtVrm4CMw94qD-0OY6cp0g-4eg1tq5UYlis0-8vwnY5-5Rz9hvTvow"
+topic_id: "v2:BFJC"
+topic_path: "ct2-internals/model-format"
+semantic_id: "NUryw5Lk5KM_q82auuFlmKu_6cAp4AAE"
+related_ids:
+  - "BUrS-5mkZuN141UY3njlmZ-34UA0QAAG"
+  - "JRJy142AR2s7o8UL1Gttqbc3-djlQAAC"
 ---
+# Model import pipeline: specs & converters
 
 Sourced from:
 
@@ -42,8 +30,8 @@ A converter reads the source framework's weights, instantiates a `ModelSpec` sub
 
 File map:
 
-- Specs: `python/ctranslate2/specs/` (`model_spec.py`, `common_spec.py`, `attention_spec.py`, `transformer_spec.py`, `whisper_spec.py`, `wav2vec2_spec.py`, `wav2vec2bert_spec.py`)
-- Converters: `python/ctranslate2/converters/` (`converter.py` base; `transformers.py`, `fairseq.py`, `marian.py`, `opennmt_py.py`, `opennmt_tf.py`, `opus_mt.py`, `openai_gpt2.py`, `eole_ct2.py`)
+- Specs: `python/ctranslate2/specs/` (`model_spec.py`, `common_spec.py`, `attention_spec.py`, `transformer_spec.py`, `whisper_spec.py`, `wav2vec2_spec.py`, `wav2vec2bert_spec.py`, `drama3_spec.py`)
+- Converters: `python/ctranslate2/converters/` (`converter.py` base; `transformers.py`, `fairseq.py`, `marian.py`, `opennmt_py.py`, `opennmt_tf.py`, `opus_mt.py`, `openai_gpt2.py`, `eole_ct2.py`; plus the Drama 3 helpers `drama3_codec.py`/`drama3_weights.py`)
 - C++ loader: `src/models/model_factory.cc`, `include/ctranslate2/models/model_factory.h`, and the `src/models/*.cc` model classes
 
 ## 2. Specs (declarative weight + layer layout)
@@ -55,15 +43,15 @@ Traversal is generic: `visit_spec` (`model_spec.py:57`) recursively walks `__dic
 Key `LayerSpec` methods:
 
 - `validate()` (`model_spec.py:101`) — visits every attr; any still `None` is collected and raises `ValueError`. Also normalizes types here: `float64→float32`, Python `float→float32` scalar, `bool→int8`, `str→int8` UTF-8 byte array (unless it's `OPTIONAL`), wrapping ndarrays/tensors in `NumpyVariable`/`PyTorchVariable`.
-- `optimize(quantization)` (`model_spec.py:262`) — calls `_alias_variables()` (dedup identical tensors, replacing the later one with a string alias to the earlier name; `model_spec.py:169`) then `_quantize()` (`model_spec.py:191`): a weight is quantizable when a sibling `<name>_scale` attribute exists (int8/int16 produce a scale; float16/bfloat16/float32 just cast). Accepted schemes in `ACCEPTED_MODEL_TYPES` (`model_spec.py:27`).
+- `optimize(quantization)` (`model_spec.py:266`) — calls `_alias_variables()` (dedup identical tensors, replacing the later one with a string alias to the earlier name; `model_spec.py:169`) then `_quantize()` (`model_spec.py:191`): a weight is quantizable when a sibling `<name>_scale` attribute exists (int8/int16 produce a scale; float16/bfloat16/float32 just cast). Accepted schemes in `ACCEPTED_MODEL_TYPES` (`model_spec.py:27`).
 - `variables(prefix, ordered)` (`model_spec.py:143`) — flattens the tree to a `{scoped_name: value}` dict (skipping `OPTIONAL`).
 
-A **`ModelSpec`** (`model_spec.py:323`) is the top-level `LayerSpec`. It adds `_config` (a `ModelConfig`) and `_files`, and is abstract via two properties a subclass must define:
+A **`ModelSpec`** (`model_spec.py:327`) is the top-level `LayerSpec`. It adds `_config` (a `ModelConfig`) and `_files`, and is abstract via two properties a subclass must define:
 
-- `name` (`model_spec.py:331`) — the spec-name string written into `model.bin` and used as the C++ registry key.
-- `revision` (`model_spec.py:337`) — integer bumped whenever the weight layout changes.
+- `name` (`model_spec.py:336`) — the spec-name string written into `model.bin` and used as the C++ registry key.
+- `revision` (`model_spec.py:341`) — integer bumped whenever the weight layout changes.
 
-`ModelSpec.save()` (`model_spec.py:364`) writes `model.bin` (via `_serialize`), `config.json`, and any registered files. `_serialize` (`model_spec.py:382`) is the binary format: u32 `CURRENT_BINARY_VERSION`, the spec name string, u32 `revision`, then the variable count and for each variable its name, shape, dtype id (`_dtype_to_type_id`, order matches `include/ctranslate2/types.h` `DataType`), byte length, and raw bytes; finally the alias table. Subclasses `SequenceToSequenceModelSpec` (`model_spec.py:464`) and `LanguageModelSpec` (`model_spec.py:578`) add vocabulary registration/validation and emit `*_vocabulary.json` (collapsing identical source/target vocabs to a single `shared`).
+`ModelSpec.save()` (`model_spec.py:368`) writes `model.bin` (via `_serialize`), `config.json`, and any registered files. `_serialize` (`model_spec.py:386`) is the binary format: u32 `CURRENT_BINARY_VERSION`, the spec name string, u32 `revision`, then the variable count and for each variable its name, shape, dtype id (`_dtype_to_type_id`, order matches `include/ctranslate2/types.h` `DataType`), byte length, and raw bytes; finally the alias table. Subclasses `SequenceToSequenceModelSpec` (`model_spec.py:468`) and `LanguageModelSpec` (`model_spec.py:582`) add vocabulary registration/validation and emit `*_vocabulary.json` (collapsing identical source/target vocabs to a single `shared`).
 
 **Leaf specs** (the bottom of the tree), `common_spec.py`:
 
@@ -72,7 +60,7 @@ A **`ModelSpec`** (`model_spec.py:323`) is the top-level `LayerSpec`. It adds `_
 - `Conv1DSpec` (`common_spec.py:55`), `EmbeddingsSpec` (`common_spec.py:62`, has `weight` + OPTIONAL `weight_scale`/`multiply_by_sqrt_depth`).
 - Enums (`Activation`, `EmbeddingsMerge`, `Quantization`) are mirrored to C++ headers — comments name the counterpart, e.g. `Activation` matches `include/ctranslate2/ops/activation.h` (`common_spec.py:6`).
 
-**Nesting example**, `transformer_spec.py`: `TransformerEncoderSpec` (`:10`) holds a list `self.layer = [TransformerEncoderLayerSpec(...) ...]` (`:96`), a `LayerNormSpec` (`:90`), an `embeddings` list of `EmbeddingsSpec` (`:83`), plus scalar config attrs stored as fixed-width numpy types (e.g. `self.num_heads = np.dtype("int16").type(num_heads)`, `:79`). Each `TransformerEncoderLayerSpec` (`:295`) nests `self.self_attention = MultiHeadAttentionSpec(...)` and `self.ffn = FeedForwardSpec(...)` (`:313`,`:328`). Optional sub-norms are added or removed dynamically (`delattr(self.self_attention, "layer_norm")`, `:342`). The concrete `TransformerSpec(SequenceToSequenceModelSpec)` returns `name = "TransformerSpec"` (`:582`) and `revision = 7` (`:586`).
+**Nesting example**, `transformer_spec.py`: `TransformerEncoderSpec` (`:10`) holds a list `self.layer = [TransformerEncoderLayerSpec(...) ...]` (`:96`), a `LayerNormSpec` (`:90`), an `embeddings` list of `EmbeddingsSpec` (`:83`), plus scalar config attrs stored as fixed-width numpy types (e.g. `self.num_heads = np.dtype("int16").type(num_heads)`, `:79`). Each `TransformerEncoderLayerSpec` (`:295`) nests `self.self_attention = MultiHeadAttentionSpec(...)` and `self.ffn = FeedForwardSpec(...)` (`:313`,`:328`). Optional sub-norms are added or removed dynamically (`delattr(self.self_attention, "layer_norm")`, `:342`). `MultiHeadAttentionSpec` also carries OPTIONAL per-layer `rotary_scaling_type`/`rotary_scaling_factor` (`attention_spec.py:42-43`, added for Gemma 3's global-attention layers), read per attention scope in C++ (`attention_layer.cc:78-81`). The concrete `TransformerSpec(SequenceToSequenceModelSpec)` returns `name = "TransformerSpec"` (`:582`) and `revision = 7` (`:586`).
 
 ## 3. Converters (Loader / Converter pattern)
 
@@ -84,35 +72,36 @@ Base class `Converter` (`converter.py:11`, abstract). The public entry is `conve
 4. `spec.optimize(quantization=...)`,
 5. wipe/create `output_dir`, `spec.save(output_dir)`.
 
-`declare_arguments` / `convert_from_args` (`converter.py:14`,`:40`) wire the shared CLI flags (`--output_dir`, `--vocab_mapping`, `--quantization`, `--force`) used by the `ct2-*-converter` console scripts.
+`declare_arguments` / `convert_from_args` (`converter.py:14`,`:40`) wire the shared CLI flags (`--output_dir`, `--vocab_mapping`, `--quantization`, `--force`) used by the `ct2-*-converter` console scripts (`python/setup.py:125-136`; `ct2-eole-converter` was added in the v4.9 merge).
 
-A concrete converter implements `_load`. In `transformers.py`, `TransformersConverter._load()` (`:106`) reads the HF `AutoConfig`, looks up a registered loader by the config's class name (`_MODEL_LOADERS.get(config_name)`, `:113`), loads the HF model + tokenizer, then calls `spec = loader(model, tokenizer)` (`:159`). Loaders register themselves with the `@register_loader("<HFConfigName>")` decorator (`:57`), which instantiates the loader class into `_MODEL_LOADERS`.
+A concrete converter implements `_load`. In `transformers.py`, `TransformersConverter._load()` (`:176`) reads the HF `AutoConfig`, looks up a registered loader by the config's class name (`_MODEL_LOADERS.get(config_name)`, `:191`), loads the HF model + tokenizer, then calls `spec = loader(model, tokenizer)` (`:237`). Loaders register themselves with the `@register_loader("<HFConfigName>")` decorator (`register_loader`, `:62`), which instantiates the loader class into `_MODEL_LOADERS` (`:66`). One exception bypasses the registry: a local Fish Speech checkpoint (`model_type == "fish_omni"`) goes to `Drama3Loader` (`_get_drama3_path`, `:111`; branch at `:177-183`) — see `transformers-converter-loaders.md` §1.
 
-The **`ModelLoader`** abstract base (`transformers.py:199`) is where weights actually move into the spec. `__call__` builds the spec, then calls `set_config`, `set_vocabulary`, and architecture-specific setters; the convention is small reusable `set_*` helpers that assign source tensors onto leaf-spec attributes by **direct attribute assignment**:
+The **`ModelLoader`** abstract base (`transformers.py:277`) is where weights actually move into the spec. `__call__` builds the spec, then calls `set_config`, `set_vocabulary`, and architecture-specific setters; the convention is small reusable `set_*` helpers that assign source tensors onto leaf-spec attributes by **direct attribute assignment**:
 
-- `set_layer_norm(spec, module)` → `spec.gamma = module.weight; spec.beta = module.bias` (`:233`)
-- `set_linear(spec, module, quant_type)` → `spec.weight = module.weight` (or `qweight`/`scales`/`qzeros` for AWQ), optional transpose, `spec.bias = module.bias` (`:237`)
-- `set_embeddings(spec, module)` → `spec.weight = module.weight` (`:250`)
-- `set_position_encodings(spec, module)` → `spec.encodings = module.weight` (`:253`)
+- `set_layer_norm(spec, module)` → `spec.gamma = module.weight; spec.beta = module.bias` (`:311`)
+- `set_linear(spec, module, quant_type)` → `spec.weight = module.weight` (or `qweight`/`scales`/`qzeros` for AWQ), optional transpose, `spec.bias = module.bias` (`:315`)
+- `set_embeddings(spec, module)` → `spec.weight = module.weight` (`:328`)
+- `set_position_encodings(spec, module)` → `spec.encodings = module.weight` (`:331`)
 
-Higher-level setters compose these by zipping spec sub-lists with source layers, e.g. `BartLoader.set_encoder` (`:332`) iterates `for layer_spec, layer in zip(spec.layer, encoder.layers): self.set_attention(...); self.set_linear(layer_spec.ffn.linear_0, layer.fc1); ...`. A loader names the HF spec it targets via `from_config` factory calls like `transformer_spec.TransformerSpec.from_config(...)` (`:296`). Other framework converters (`fairseq.py`, `marian.py`, `opennmt_*`, `opus_mt.py`, `openai_gpt2.py`, `eole_ct2.py`) follow the same `_load` → instantiate spec → assign-weights → return shape.
+Higher-level setters compose these by zipping spec sub-lists with source layers, e.g. `BartLoader.set_encoder` (`:895`) iterates `for layer_spec, layer in zip(spec.layer, encoder.layers): self.set_attention(...); self.set_linear(layer_spec.ffn.linear_0, layer.fc1); ...`. A loader names the HF spec it targets via `from_config` factory calls like `transformer_spec.TransformerSpec.from_config(...)` (`BartLoader.get_model_spec`, `:859`). Other framework converters (`fairseq.py`, `marian.py`, `opennmt_*`, `opus_mt.py`, `openai_gpt2.py`, `eole_ct2.py`) follow the same `_load` → instantiate spec → assign-weights → return shape.
 
 ## 4. C++ loading
 
-The serialized `name` string drives construction. `model_factory.cc` defines `register_supported_models()` (`:13`), which calls the templated `register_model<ModelClass>("<SpecName>"[, ctor args])` for each known spec name, e.g.:
+The serialized `name` string drives construction. `model_factory.cc` defines `register_supported_models()` (`:14`), which calls the templated `register_model<ModelClass>("<SpecName>"[, ctor args])` for each known spec name, e.g.:
 
 ```cpp
-register_model<TransformerModel>("TransformerSpec");        // model_factory.cc:18
+register_model<TransformerModel>("TransformerSpec");        // model_factory.cc:19
 register_model<TransformerDecoderModel>("TransformerDecoderSpec");
 register_model<TransformerEncoderModel>("TransformerEncoderSpec");
 register_model<WhisperModel>("WhisperSpec");
+register_model<Drama3Model>("Drama3Spec");               // Fish Speech TTS (#2123), model_factory.cc:26
 register_model<Wav2Vec2Model>("Wav2Vec2Spec");
 register_model<Wav2Vec2BertModel>("Wav2Vec2BertSpec");
 ```
 
-Empty-string `""`, `"TransformerBase"`, `"TransformerBig"` are kept for backward compatibility (`model_factory.cc:14-17`), some with constructor args like `/*num_heads=*/8`.
+Empty-string `""`, `"TransformerBase"`, `"TransformerBig"` are kept for backward compatibility (`model_factory.cc:15-18`), some with constructor args like `/*num_heads=*/8`.
 
-The registry itself is a singleton `ModelFactory` (`model_factory.h:8`). `register_model` (`model_factory.h:16`) stores a `Builder` lambda (`std::function<std::shared_ptr<Model>()>`) keyed by name in `_registry`; `create_model(name)` (`model_factory.h:21`) looks the name up and invokes the builder, throwing `std::invalid_argument("Unknown model " + name)` on a miss. The free function `create_model` (`model_factory.cc:31`) runs `register_supported_models` once via `std::call_once` before delegating to the factory. The spec `revision` read from `model.bin` is checked by the model class against the revisions it supports (versioning is a stability guarantee per `docs/versioning.md`).
+The registry itself is a singleton `ModelFactory` (`model_factory.h:8`). `register_model` (`model_factory.h:16`) stores a `Builder` lambda (`std::function<std::shared_ptr<Model>()>`) keyed by name in `_registry`; `create_model(name)` (`model_factory.h:21`) looks the name up and invokes the builder, throwing `std::invalid_argument("Unknown model " + name)` on a miss. The free function `create_model` (`model_factory.cc:33`) runs `register_supported_models` once via `std::call_once` before delegating to the factory. The spec `revision` read from `model.bin` is checked by the model class against the revisions it supports (versioning is a stability guarantee per `docs/versioning.md`).
 
 ## 5. Adding a new architecture (practical checklist)
 

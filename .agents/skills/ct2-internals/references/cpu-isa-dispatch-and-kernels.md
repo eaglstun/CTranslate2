@@ -1,20 +1,12 @@
 ---
-title: "CPU ISA dispatch & vectorized kernels"
-summary: >-
-  How one CT2 binary carries several ISA variants of the CPU inner loops and
-  selects at runtime: the arch-gated CpuIsa enum (AVX/AVX2/AVX512 on x86, NEON
-  on arm64, plus GENERIC), get_cpu_isa()/init_isa() with the CT2_FORCE_CPU_ISA
-  override and the rule that AVX512 is never auto-selected, and cpu_features-
-  based detection. It explains the build mechanic where ENABLE_CPU_DISPATCH
-  copies kernels.cc into per-ISA object files with -mavx2/-mavx512f/-DUSE_NEON
-  flags, each compiling one TARGET_ISA explicit-specialization so symbols
-  don't collide, and the CPU_ISA_DISPATCH constexpr-binding switch. Also
-  covers the Vec<T,ISA> SIMD abstraction (width 4/8/16) and the separate
-  get_gemm_backend priority ladder (MKL/DNNL/Accelerate/OpenBLAS/Ruy). For
-  Metal: Apple Silicon builds get NEON+GENERIC, and CPU-reference ops on
-  Metal-resident data run these NEON kernels.
-semantic_id: "2lo45ouusm3Sg619SskpHA88oWnTwqsjChf3m5zF5tQSaXkE5Y-NX6-8XlQnqr0qwC0s2s76hY5qpb7zBrR9pA"
+topic_id: "v2:BNAM"
+topic_path: "ct2-internals/device-runtime"
+semantic_id: "MFJ81pYkIno2A422XighHA-Z6Qjn4AAN"
+related_ids:
+  - "LBI8Vo7kKmCwA6XE725EqO-ZrDhH4AAM"
+  - "AhJzyp4kLngUKs2SqmMoPLsU6Dj14AAD"
 ---
+# CPU ISA dispatch & vectorized kernels
 
 How one binary carries several ISA variants of the CPU inner loops (AVX/AVX2/AVX512/NEON) and picks one at runtime.
 
@@ -31,7 +23,7 @@ How one binary carries several ISA variants of the CPU inner loops (AVX/AVX2/AVX
 
 ## 1. The `CpuIsa` enum and runtime selection
 
-`cpu_isa.h:8-17` — the enum is **arch-gated at compile time**: x86 builds (`CT2_X86_BUILD`) know `AVX/AVX2/AVX512`, arm64 builds (`CT2_ARM64_BUILD`) know `NEON`; both have `GENERIC`. The arch define comes from CMake (`CMakeLists.txt:276-281`: arm64 → `-DCT2_ARM64_BUILD`, x86_64 → `-DCT2_X86_BUILD`).
+`cpu_isa.h:8-17` — the enum is **arch-gated at compile time**: x86 builds (`CT2_X86_BUILD`) know `AVX/AVX2/AVX512`, arm64 builds (`CT2_ARM64_BUILD`) know `NEON`; both have `GENERIC`. The arch define comes from CMake (`CMakeLists.txt:322-328`: arm64/aarch64/ARM64 — the last covers Windows ARM64 — → `-DCT2_ARM64_BUILD`, x86_64 → `-DCT2_X86_BUILD`).
 
 `get_cpu_isa()` (`cpu_isa.cc:80-83`) caches `init_isa()` in a static. `init_isa` (`cpu_isa.cc:44-78`):
 
@@ -45,16 +37,16 @@ The selection is logged at startup: `log_system_config()` prints "Selected ISA: 
 
 ## 2. The build mechanics: one source, N object files
 
-`ENABLE_CPU_DISPATCH` (default ON, `CMakeLists.txt:20`) defines `CT2_WITH_CPU_DISPATCH` (`CMakeLists.txt:297`) and invokes the macro `ct2_compile_kernels_for_isa(isa flag)` (`CMakeLists.txt:265-274`), which **copies `src/cpu/kernels.cc` into the build dir as `kernels_${isa}.cc`** and sets per-file `COMPILE_FLAGS`:
+`ENABLE_CPU_DISPATCH` (default ON, `CMakeLists.txt:21`; forced OFF with a status message on any arch other than x86_64/arm64, `:341-347`) defines `CT2_WITH_CPU_DISPATCH` (`CMakeLists.txt:351`) and invokes the macro `ct2_compile_kernels_for_isa(isa flag)` (`CMakeLists.txt:311-320`), which **copies `src/cpu/kernels.cc` into the build dir as `kernels_${isa}.cc`** and sets per-file `COMPILE_FLAGS`:
 
-- x86: `avx` → `-mavx`, `avx2` → `-mavx2 -mfma`, `avx512` → `-mavx512f -mavx512cd -mavx512vl -mavx512bw -mavx512dq` (MSVC: `/arch:*`) (`CMakeLists.txt:299-307`).
-- arm64: a single extra copy, `neon` → `-DUSE_NEON` (`CMakeLists.txt:309`).
+- x86: `avx` → `-mavx`, `avx2` → `-mavx2 -mfma`, `avx512` → `-mavx512f -mavx512cd -mavx512vl -mavx512bw -mavx512dq` (MSVC: `/arch:*`) (`CMakeLists.txt:352-361`).
+- arm64: a single extra copy, `neon` → `-DUSE_NEON` (`CMakeLists.txt:363`).
 
-The original `src/cpu/kernels.cc` is _also_ in `SOURCES` (`CMakeLists.txt:123`) with no special flags — that translation unit becomes the GENERIC variant. So the library links 4 copies of kernels.cc on x86, 2 on arm64.
+The original `src/cpu/kernels.cc` is _also_ in `SOURCES` (`CMakeLists.txt:131`) with no special flags — that translation unit becomes the GENERIC variant. So the library links 4 copies of kernels.cc on x86, 2 on arm64.
 
 ## 3. How one kernel template gets stamped per ISA
 
-Inside `kernels.cc`, the compile flags select `TARGET_ISA` and the matching vec header (`kernels.cc:5-20`): `__AVX512F__` → `CpuIsa::AVX512` + `vec_avx512.h`; `__AVX2__`/`__AVX__` similarly; NEON when `(__ARM_NEON && !CT2_WITH_CPU_DISPATCH) || USE_NEON` — i.e. on arm64 _with_ dispatch, the unflagged copy deliberately compiles GENERIC and only the `-DUSE_NEON` copy compiles NEON. Every kernel in the file is then defined as an explicit specialization for `TARGET_ISA` only (e.g. `template<> void dequantize_gemm_output<TARGET_ISA>(...)`, `kernels.cc:724-725`), so the N object files don't collide — each contributes one ISA's set of symbols for the templates declared in `kernels.h` (`template <CpuIsa ISA> void exp/gelu/softmax/layer_norm/rms_norm/quantize_s8/...`, `kernels.h:10-121`).
+Inside `kernels.cc`, the compile flags select `TARGET_ISA` and the matching vec header (`kernels.cc:5-20`): `__AVX512F__` → `CpuIsa::AVX512` + `vec_avx512.h`; `__AVX2__`/`__AVX__` similarly; NEON when `(__ARM_NEON && !CT2_WITH_CPU_DISPATCH) || USE_NEON` — i.e. on arm64 _with_ dispatch, the unflagged copy deliberately compiles GENERIC and only the `-DUSE_NEON` copy compiles NEON. Every kernel in the file is then defined as an explicit specialization for `TARGET_ISA` only (e.g. `template<> void dequantize_gemm_output<TARGET_ISA>(...)`, `kernels.cc:724-725`), so the N object files don't collide — each contributes one ISA's set of symbols for the templates declared in `kernels.h` (`template <CpuIsa ISA> void exp/gelu/softmax/layer_norm/rms_norm/quantize_s8/...`, `src/cpu/kernels.h:10-121`).
 
 The runtime selector is `CPU_ISA_DISPATCH` (`cpu_isa.h:42-83`) — the same constexpr-binding switch trick as `DEVICE_DISPATCH`: each `CPU_ISA_CASE` binds `constexpr cpu::CpuIsa ISA = ...` (`cpu_isa.h:27-32`). With `CT2_WITH_CPU_DISPATCH` it switches over all built ISAs; without it, it collapses to a single `default:` case whose ISA is whatever the whole library was compiled for (`cpu_isa.h:58-83`). Callers are the CPU primitives (`CPU_ISA_DISPATCH((cpu::gelu<ISA>(...)))`, `src/cpu/primitives.cc:307`) and CPU op kernels (`src/ops/softmax_cpu.cc:15`).
 
@@ -69,7 +61,7 @@ Kernels are written once against this interface: `vectorized_unary_transform` st
 
 ## 5. CPU GEMM backends (separate axis from ISA)
 
-GEMM never goes through kernels.cc — `cpu::get_gemm_backend(compute_type)` (`src/cpu/backend.cc:50-90`) picks an external library by compile-time availability **in priority order**: MKL (fp32/int16/int8, only if `mayiuse_mkl()`) → DNNL (fp32/int8) → Accelerate (fp32 only) → OpenBLAS (fp32 only) → Ruy (int8 + fp32) → NONE. `mayiuse_mkl()` requires a genuine-Intel CPU unless overridden by the `CT2_USE_MKL` env var (`backend.cc:10-31`). Consequences: on an Accelerate build, int8 GEMM needs Ruy (`WITH_RUY=ON`) or it has no backend (`has_gemm_backend`, `backend.cc:92-94` — this feeds compute-type resolution, see `compute-type-resolution.md`); MKL packed weights are gated by `CT2_PACKED_GEMM` (`backend.cc:101-106`); MKL/DNNL prefer the u8s8s32 form (`prefer_u8s8s32_gemm`, `backend.cc:96-99`). The chosen backends are logged at startup (`src/utils.cc:48-57`).
+GEMM never goes through kernels.cc — `cpu::get_gemm_backend(compute_type)` (`src/cpu/backend.cc:50-90`) picks an external library by compile-time availability **in priority order**: MKL (fp32/int16/int8, only if `mayiuse_mkl()`) → DNNL (fp32/int8) → Accelerate (fp32 only) → OpenBLAS (fp32 only) → Ruy (int8 + fp32) → NONE. `mayiuse_mkl()` requires a genuine-Intel CPU unless overridden by the `CT2_USE_MKL` env var (`backend.cc:10-31`). Consequences: on an Accelerate build, int8 GEMM needs Ruy (`WITH_RUY=ON`) or it has no backend (`has_gemm_backend`, `backend.cc:92-94` — this feeds compute-type resolution, see `compute-type-resolution.md`); MKL packed weights are gated by `CT2_PACKED_GEMM` (`backend.cc:101-106`); MKL/DNNL prefer the u8s8s32 form (`prefer_u8s8s32_gemm`, `backend.cc:96-99`). The chosen backends are logged at startup (`src/utils.cc:48-57`). Ruy's `ruy::Context` is per thread (`get_ruy_context`, `backend.cc:108-139`): a plain `thread_local` everywhere except Windows, where it is heap-allocated and freed by `clear_ruy_context()` from `destroy_context` because joining Ruy's threads at thread exit deadlocks.
 
 ### Relevance to the Metal backend
 

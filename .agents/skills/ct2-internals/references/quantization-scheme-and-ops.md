@@ -1,22 +1,12 @@
 ---
-title: "Quantization Scheme & the Quantize/Dequantize Ops"
-summary: >-
-  CT2's int8 quantization scheme — symmetric, per-row, scale=127/amax with no
-  zero-point — and the Quantize and Dequantize ops that implement it on any
-  device. The same convention is defined in the CPU kernel quantize_s8_row,
-  the CUDA quantize_kernel, and the Python converter _quantize; activations
-  are quantized dynamically each forward pass while weight scales are static
-  in {scope}/weight_scale. It details Quantize's three ctor options
-  (int16_scale_type governing int16 only, shift_to_uint8 for CPU u8s8s32
-  backends and CUDA/Metal-skipped, round_before_cast gated on binary version
-  5) and Dequantize's two overloads: simple int8-to-float and the GEMM-output
-  rescale that divides int32 by a_scale*b_scale then fuses bias and
-  activation. int32 accumulation is the contract, keeping GEMM pure-integer
-  and exact; AWQ ({scope}/weight_zero) is a separate asymmetric scheme. Metal
-  routes all three kernels with the fused epilogue and also accepts fp16
-  endpoints.
-semantic_id: "yl4wxo6Gm33ywylNxn0JvacUr-uTwi8nDhd1G9SV1uYYQWkX5b-pWq04egy_rlw6oG0k2856zY569Ry_Rrp9pQ"
+topic_id: "v2:BHGC"
+topic_path: "ct2-internals/core-compute"
+semantic_id: "KlN6zMhjHzNkdw-PxWQYrKaQqpnnoAAN"
+related_ids:
+  - "HlJi7IKFH2MIZlTP4G45rK4xq7Bn8AAD"
+  - "718sDU7GXzjMVg1OzHwc5eWBpT7mIAAG"
 ---
+# Quantization Scheme & the Quantize/Dequantize Ops
 
 CT2's int8 scheme (symmetric, per-row, no zero-point) and the two ops that implement it
 at runtime, on any device.
@@ -39,22 +29,25 @@ Defined identically in three places:
 
 - CPU kernel `quantize_s8_row`: `const auto scale = (amax != 0.f ? int8_max / amax : 1.f)` (`src/cpu/kernels.cc:585-586`).
 - CUDA `quantize_kernel`: `scale = max != 0.f ? 127.f / max : 1.f; scales[blockIdx.x] = scale` (`src/ops/quantize_gpu.cu:75-76`).
-- Python converter `_quantize`: `scale = 127.0 / amax` per output row, `amax[amax == 0] = 127.0` (`python/ctranslate2/specs/model_spec.py:234-236`).
+- Python converter `_quantize`: `scale = 127.0 / amax` per output row, `amax[amax == 0] = 127.0`,
+  plus a floor `amax = max(amax, 127 / FLT_MAX)` so tiny nonzero rows don't produce an inf
+  float32 scale (#2117) (`python/ctranslate2/specs/model_spec.py:236-240`).
 
 **Activations are quantized dynamically** — the `Quantize` op runs every forward pass and
 emits one scale per row of the flattened input: `scale.resize({batch_size})` where
 `batch_size = input.size() / input.dim(-1)` (`src/ops/quantize.cc:40-42`).
 
-**Weight scales are static** — computed offline by the converter (`model_spec.py:199-239`)
+**Weight scales are static** — computed offline by the converter (`model_spec.py:199-262`;
+`LayerSpec._quantize` now also takes an optional `variable_filter`, `:191,200-201`)
 or at load time by `Model::ensure_dtype`, which reuses the same `Quantize` op ("Use the
-same quantization logic as in model_spec.py", `src/models/model.cc:303-328`). They are
+same quantization logic as in model_spec.py", `Model::ensure_dtype`, `src/models/model.cc:317-370`). They are
 stored as the model variable `{scope}/weight_scale` and picked up by layers:
 `model.get_variable_if_exists(scope + "/weight_scale")` (`src/layers/common.cc:277`
-for Dense; `:56` Embeddings; `:531` Conv1D).
+for Dense; `:56` Embeddings; `:575` Conv1D).
 
 > **Scope note — `_qzero`/AWQ is a DIFFERENT scheme.** A `{scope}/weight_zero` variable
 > (`src/layers/common.cc:278`) routes Dense to the asymmetric AWQ path
-> (`ops::DequantizeAwq` / `GemmAwq` / `GemvAwq`, `src/layers/common.cc:406-442`), which has
+> (`ops::DequantizeAwq` / `GemmAwq` / `GemvAwq`, `src/layers/common.cc:412-448`), which has
 > zero-points and its own packed format. Nothing below applies to it.
 
 ## 2. The Quantize op
@@ -128,7 +121,7 @@ The CPU side has a vectorized fused kernel for the common `!trans_a && trans_b` 
 ## 4. int32 accumulation is the contract
 
 Integer GEMM always accumulates in **int32** — `Gemm::compute<D, int8_t, int32_t>`
-(`src/ops/gemm.cc:119`) — and `dequantize_gemm_output` always reads int32
+(`src/ops/gemm.cc:193`) — and `dequantize_gemm_output` always reads int32
 (`c.data<int32_t>()`, `src/ops/dequantize_cpu.cc:60`, `ops/dequantize_gpu.cu:134`). All
 scaling/bias/activation lives in Dequantize, so the GEMM itself runs pure-integer and
 exact (see the alpha/beta contract in `gemm-op-and-dtype-dispatch.md`). The full pipeline
@@ -141,6 +134,16 @@ weight (int8, static b_scale from           │                          +bias, 
   {scope}/weight_scale) ────────────────────┘
 ```
 
+That is the portable path. Before it, `Dense` offers the call to
+`Gemm::try_weight_only_int8(input, weight, qscale, output, activation, bias, residual)`
+(`src/layers/common.cc:360-369`): on upstream's `Device::MPS` with fp16 activations this runs a
+fused weight-only int8 GEMM (int8 weights × fp16 input, float scales + bias + residual +
+activation in one epilogue, no activation quantization — `src/ops/gemm_mps.mm:96-131`); on
+every other device it returns false. Also note that on MPS, `compute_type="int8"` and
+`"int8_float16"` resolve to **FLOAT16** (`src/types.cc:244-251,301-304`, logged by
+`model.cc:928-936`); only `int8_float32`/`int8_bfloat16` keep int8 weights there. MPS has its
+own `Quantize`/`Dequantize` impls (`src/ops/quantize_mps.mm`, `dequantize_mps.mm`).
+
 ---
 
 ### Relevance to the Metal backend
@@ -148,7 +151,7 @@ weight (int8, static b_scale from           │                          +bias, 
 - Both ops route to GPU kernels by the operator()-level targeted-routing pattern:
   `src/ops/quantize.cc:44-60` → `metal::quantize_s8`, `src/ops/dequantize.cc:38-52` and
   `:76-101` → `metal::dequantize_s8` / `metal::dequantize_gemm_output_s8` (declared in
-  `src/metal/primitives.h:99-121`, MSL bodies in `src/metal/kernels/kernels_msl.h`).
+  `src/metal/primitives.h:171-191`, MSL bodies in `src/metal/kernels/kernels_msl.h`).
 - The Metal routing also accepts **fp16** endpoints (int8_float16 models), which the
   generic `DEVICE_AND_FLOAT_DISPATCH` would reject in a non-CUDA build.
 - `shift_to_uint8` is skipped on Metal exactly like CUDA — it's a CPU-GEMM-backend

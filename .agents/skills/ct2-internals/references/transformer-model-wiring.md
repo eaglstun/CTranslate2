@@ -1,23 +1,12 @@
 ---
-title: "Transformer model wiring (spec config → constructed layer graph)"
-summary: >-
-  How a serialized Transformer becomes a constructed
-  TransformerEncoder/TransformerDecoder object tree at load — the assembly map
-  from spec config to layer graph. Three thin model classes
-  (as_sequence_to_sequence, as_sequence_generator, as_sequence_encoder) build
-  layers under the encoder/decoder scope prefixes, and the ctors resolve
-  everything from model variables where presence/absence IS the config:
-  build_embeddings_scale (sqrt(d_model) or an explicit value),
-  build_position_encoder (learned vs sinusoidal, skipped when attention has
-  RoPE/ALiBi/relative), optional layernorm_embedding, the layer stack, final
-  _output_norm, and decoder extras like _outputs_scale, sliding_window, and
-  final_logit_softcapping. Output projection _proj is a plain Dense with no
-  C++ tying logic — tying happens via converter aliasing so
-  decoder/projection/weight resolves to the same StorageView as the embedding.
-  Structural options (GLU, rms_norm, GQA, parallel_residual, sandwich norms)
-  manifest as weight-variable presence/shape, not scalar attributes.
-semantic_id: "Sx6jwo-Ku23bwX18Rm1pvSc4oyqTjq4HCpViG4St4v4uCjkGxa-tVg-ofh0dp_ceoi8o2s7wjYx-qQ3_Tvz_5Q"
+topic_id: "v2:BKHC"
+topic_path: "ct2-internals/transformer-wiring"
+semantic_id: "AwrjSI2HXmZYK1XitWht_DUw6DqjgAAC"
+related_ids:
+  - "BxLjwoyEDOFYD_fvHWBrvb2i5CsDwAAB"
+  - "Sxrn4J6EGuTZIt21l20t3bc44annwAAL"
 ---
+# Transformer model wiring (spec config → constructed layer graph)
 
 CT2-architecture reference: how a serialized Transformer model becomes a constructed
 `TransformerEncoder`/`TransformerDecoder` object tree at load time — embeddings scale,
@@ -28,8 +17,8 @@ embeddings). This is the assembly map; norm _placement_ execution is
 
 Source: `src/models/transformer.cc`, `src/layers/transformer.cc`,
 `src/layers/common.cc` (Dense), `python/ctranslate2/specs/transformer_spec.py`,
-`python/ctranslate2/specs/model_spec.py`. Line numbers verified by read on 2026-06-11 —
-re-grep symbols before acting.
+`python/ctranslate2/specs/model_spec.py`. Line numbers verified 2026-12-11 against
+9368204c. Re-grep symbols before acting.
 
 ## Model classes → replicas (`src/models/transformer.cc`)
 
@@ -54,68 +43,74 @@ excludes `projection` (the output layer can be dynamically vocab-masked).
 
 ## Constructor wiring (`src/layers/transformer.cc`)
 
-`TransformerEncoder` ctor (`layers/transformer.cc:408`) and `TransformerDecoder` ctor (`:490`)
+`TransformerEncoder` ctor (`layers/transformer.cc:436`) and `TransformerDecoder` ctor (`:520`)
 resolve everything from model variables — presence/absence of a variable IS the config:
 
-- **Embeddings scale** — `build_embeddings_scale` (`:384-405`): reads
+- **Embeddings scale** — `build_embeddings_scale` (`:388-409`): reads
   `scope/scale_embeddings` (falling back to the older
   `scope/embeddings/multiply_by_sqrt_depth`). The attribute is **either a bool flag or
-  the actual value** (`:396`): int8-true → `sqrt(d_model)` (`:398`, the classic
-  `x * sqrt(d_model)`); a float ≠ 1 → that value (`:399`, e.g. BART's `embed_scale`,
-  `transformers.py:404`); int8-false / float 1 / absent → `nullptr` (no Mul at all).
+  the actual value** (`:400`): int8-true → `sqrt(d_model)` (`:402`, the classic
+  `x * sqrt(d_model)`); a float ≠ 1 → that value (`:403`, e.g. BART's `embed_scale`,
+  `transformers.py:967`); int8-false / float 1 / absent → `nullptr` (no Mul at all).
   The spec defaults `scale_embeddings = True` (`transformer_spec.py:86`, `:228`) and
   converters for LLM families overwrite it to `False` (grep `scale_embeddings` in
   `converters/transformers.py`).
-- **Position encoder** — `build_position_encoder` (`:372-382`): if
+- **Position encoder** — `build_position_encoder` (`:376-386`): if
   `scope/position_encodings/encodings` exists → learned `PositionEmbedding`, else
   `SinusoidalPositionEncoder`. But it's **skipped entirely** when the first layer's
-  attention has its own positional scheme (`:423-425`, `:512-514`:
+  attention has its own positional scheme (`:451-453`, `:542-544`:
   `has_positional_embeddings()` — RoPE/ALiBi/relative). The spec mirrors this: it only
   creates `position_encodings` when no relative/rotary/alibi option is set
   (`transformer_spec.py:235-241`).
 - **`layernorm_embedding`** — optional norm right after embedding+position
-  (`:414`, `:498`; applied at `:440-441`, `:652-653`); spec flag `layernorm_embedding`
+  (`:442`, `:528`; applied at `:469-470`, `:683-684`); spec flag `layernorm_embedding`
   (`transformer_spec.py:91-92`, `:244-245`).
-- **Layer stack** — `build_layers_list<TransformerEncoderLayer/...>` (`:417`, `:504`)
+- **Layer stack** — `build_layers_list<TransformerEncoderLayer/...>` (`:445`, `:534`)
   over `scope + "/layer"` (i.e. `layer_0`, `layer_1`, …), passing `num_heads`,
   `pre_norm`, `activation`, flash-attention flag, and (decoder) the shared `Alibi`
-  object (`make_alibi`, `:477`). Each layer ctor builds the optional sandwich /
-  parallel-residual norms (`:69-72` encoder, `:169-187` decoder) — execution branches
+  object (`make_alibi`, `:507`). Each layer ctor builds the optional sandwich /
+  parallel-residual norms (`:73-76` encoder, `:173-180` decoder) — execution branches
   are `norm-placement-in-transformers.md`'s territory.
-- **Final norm** — `_output_norm` = optional `scope/layer_norm` (`:415`, `:499`),
-  applied after the last layer (`:470-471` encoder; `:846-847` decoder). The spec only
+- **Final norm** — `_output_norm` = optional `scope/layer_norm` (`:443`, `:529`),
+  applied after the last layer (`:500-501` encoder; `:878-879` decoder). The spec only
   creates it for `pre_norm and not no_final_norm` (`transformer_spec.py:89-90`, `:242-243`).
-- **Decoder extras** — `_project_in`/`_project_out` (`:500-501`, spec `project_in_out`),
-  `_start_from_zero_embedding` (`:495`), `_outputs_scale` from `scope/scale_outputs`
-  (`:533-537` — e.g. T5's tied-embedding `d_model**-0.5`, `transformers.py:1252-1253`),
-  `_sliding_window` (`:517`), `_final_logit_softcapping` (`:519`; applied as
-  `tanh(logits/cap)*cap` at `:858-865`, Gemma2).
-- **Alignment** — `alignment_layer`/`alignment_heads` attributes (`:521-531`): negative
+- **Decoder extras** — `_project_in`/`_project_out` (`:530-531`, spec `project_in_out`),
+  `_start_from_zero_embedding` (`:525`), `_outputs_scale` from `scope/scale_outputs`
+  (`:564-568`; e.g. T5's `d_model**-0.5`, written only when `_scale_decoder_outputs` says
+  so: tied embeddings on Transformers 4, `config.scale_decoder_outputs` on Transformers 5, never
+  for mT5 on Transformers ≥5, `transformers.py:1822-1830`, `:1937-1941`),
+  `_sliding_window` (`:547`), `_final_logit_softcapping` (`:549`; applied as
+  `tanh(logits/cap)*cap` at `:890-897`; Gemma 2/3, T5Gemma).
+- **Relative-bias sharing** — `_shared_position_bias` (`:455` encoder, `:550` decoder) from
+  `has_shared_position_bias` (`:416-433`): true unless the per-layer
+  `relative_attention_bias` tables resolve to different tensors (UMT5). When false, the
+  stack passes a null `position_bias` so each layer computes its own.
+- **Alignment** — `alignment_layer`/`alignment_heads` attributes (`:552-562`): negative
   layer wraps from the end, `alignment_heads == 0` means all heads;
-  `set_alignment_heads` (`:568`) records which layer's cross-attention feeds the
-  returned `attention` tensor (averaged via `ops::Mean` at `:828-829`).
+  `set_alignment_heads` (`:599`) records which layer's cross-attention feeds the
+  returned `attention` tensor (averaged via `ops::Mean` at `:860-861`).
 
-The decoder's forward order is `decode()` (`:624`): embeddings → zero-first-timestep →
+The decoder's forward order is `decode()` (`:655`): embeddings → zero-first-timestep →
 scale Mul → project_in → position encoder (`offset = max(step, 0)`) →
 layernorm_embedding → layer stack → output_norm → project_out → outputs_scale →
 `_proj` (logits) → softcapping.
 
 ## Output projection & tied embeddings
 
-`_proj` is a plain `Dense(model, scope + "/projection")` (`layers/transformer.cc:516`). The
+`_proj` is a plain `Dense(model, scope + "/projection")` (`layers/transformer.cc:546`). The
 `Dense` ctor (`common.cc:270`) resolves `scope + "/weight_packed"` then
 `scope + "/weight"` (`get_linear_weight`, `common.cc:258`) — there is **no tying logic
 in C++ at all**. Tying happens upstream:
 
 1. The converter assigns the lm_head tensor onto `spec.decoder.projection`
-   (`set_linear(spec.decoder.projection, model.lm_head)`, `transformers.py:306` et al.);
+   (`set_linear(spec.decoder.projection, model.lm_head)`, `transformers.py:869` et al.);
    for a tied model that tensor _is_ the embedding matrix.
 2. `ModelSpec._alias_variables` (`model_spec.py:169`) finds element-wise-equal
    duplicates and serializes the later name as a string **alias** —
    `decoder/projection/weight` → alias of `decoder/embeddings/weight` (alphabetical
    order keeps the embeddings copy).
 3. At load, `Model::load` registers each alias via `register_variable_alias`
-   (`model.cc:766-771`, including the paired `_scale`/`_zero` names), so Dense's lookup
+   (`model.cc:801-810`, including the paired `_scale`/`_zero` names), so Dense's lookup
    of `decoder/projection/weight` resolves to the **same StorageView** as the embedding.
 
 Subtlety: the surviving variable name contains `embeddings`, so
@@ -131,16 +126,16 @@ variables in `model.bin`, then read with `get_attribute_with_default` /
 
 | Spec attribute (dtype)        | C++ read site (`layers/transformer.cc`)                         |
 | ----------------------------- | --------------------------------------------------------------- |
-| `num_heads` (int16)           | `:412`/`:492` `get_attribute_with_default<int32_t>(…, 8)`       |
-| `pre_norm` (bool→int8)        | `:421`/`:508` `get_flag_with_default(…, true)` → per-layer ctor |
-| `activation` (int8 enum)      | `:422`/`:509` `get_enum_value<ops::ActivationType>`             |
-| `embeddings_merge` (encoder)  | `:410` `get_enum_value<EmbeddingsMerge>`                        |
-| `scale_embeddings` (flag/val) | `build_embeddings_scale` `:384`                                 |
-| `alignment_layer/heads`       | `:521-524` (decoder ctor)                                       |
-| `sliding_window` (int32)      | `:517`                                                          |
-| `alibi`, `scale_alibi`, …     | `make_alibi` `:477-488`                                         |
-| `final_logit_softcapping`     | `:519`                                                          |
-| `start_from_zero_embedding`   | `:495`                                                          |
+| `num_heads` (int16)           | `:440`/`:522` `get_attribute_with_default<int32_t>(…, 8)`       |
+| `pre_norm` (bool→int8)        | `:449`/`:538` `get_flag_with_default(…, true)` → per-layer ctor |
+| `activation` (int8 enum)      | `:450`/`:539` `get_enum_value<ops::ActivationType>`             |
+| `embeddings_merge` (encoder)  | `:438` `get_enum_value<EmbeddingsMerge>`                        |
+| `scale_embeddings` (flag/val) | `build_embeddings_scale` `:388`                                 |
+| `alignment_layer/heads`       | `:552-555` (decoder ctor)                                       |
+| `sliding_window` (int32)      | `:547`                                                          |
+| `alibi`, `scale_alibi`, …     | `make_alibi` `:507-518`                                         |
+| `final_logit_softcapping`     | `:549`                                                          |
+| `start_from_zero_embedding`   | `:525`                                                          |
 
 Structural options (`ffn_glu`, `rms_norm`, `num_heads_kv`, `parallel_residual`,
 `pre_post_layer_norm`, rotary options…) are not scalar attributes — they manifest as the

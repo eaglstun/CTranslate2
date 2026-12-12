@@ -1,23 +1,12 @@
 ---
-title: "Replica pools & the async API"
-summary: >-
-  Explains the top of the engine stack: how Translator, Generator, Encoder,
-  and Whisper are all instantiations of the header-only ReplicaPool<Replica>
-  template (each a thin veneer whose replica provides create_from_model), and
-  how ModelLoader produces device_indices.size() times num_replicas_per_device
-  replicas where a model is loaded once then copy_to'd per device and all
-  replicas on one device share the same shared_ptr<const Model> weight
-  storage. Details the Job/JobQueue/Worker mechanics on ThreadPool
-  (backpressure via a bounded queue, the idle()/before_wait hook, thread_local
-  local_worker), and the async contract through BatchJob:
-  post/post_batch/post_examples return futures, exceptions propagate via
-  exception_ptr set on every promise rather than crashing workers, and token
-  streaming is the callback field on options structs (greedy only), not a
-  separate API. Notes pool lifecycle (detach_models/set_models, clear_cache)
-  and that on single-device Metal all replicas share one const Model so int8
-  weights are resident once regardless of inter_threads.
-semantic_id: "Sxyywolrt22T0X19VktJHac4J-uTxosBCtV5CYycwszuDlkO5a_tXi84Xk0vq89apGssut_zzZxa_Syrhnzo4w"
+topic_id: "v2:BDEE"
+topic_path: "ct2-internals/python-bindings"
+semantic_id: "CQiC67BnJzNUUxh7Vg5sn6Yj4qOlwAAK"
+related_ids:
+  - "BUrS-5mkZuN141UY3njlmZ-34UA0QAAG"
+  - "MxbG85jkpyIWYwXF8cw83J-Hqj3nwAAF"
 ---
+# Replica pools & the async API
 
 The top of the engine stack: how `Translator`/`Generator`/`Encoder`/`Whisper` are all the
 same `ReplicaPool<Replica>` template, how work becomes `Job`s on a `ThreadPool`, and the
@@ -35,9 +24,13 @@ ordering details are `batching-and-length-sorting.md`.
 
 ## 1. One template, five products
 
-`ReplicaPool<Replica>` (`replica_pool.h:23-24`) is parameterized by a replica type that
-must provide `static create_from_model(const Model&)` (called in
-`ReplicaWorker::set_model`, `replica_pool.h:322-324`). The instantiations:
+`ReplicaPool<Replica>` (`replica_pool.h:32-33`) is parameterized by a replica type that
+provides `static create_from_model(const Model&)`, called in `ReplicaWorker::set_model`
+(`replica_pool.h:347-349`) **unless** the pool was built with a replica factory: the
+protected `initialize_pool(models, config, factory)` overload (`:260-265`) threads an
+optional `std::function<std::unique_ptr<Replica>(const Model&)>` into every
+`ReplicaWorker` (`:330-338`), and `set_model` prefers it (used by Drama3,
+`src/models/drama3.cc:633`). The instantiations:
 
 - `Translator : ReplicaPool<models::SequenceToSequenceReplica>` (`include/ctranslate2/translator.h:26`)
 - `Generator : ReplicaPool<models::SequenceGeneratorReplica>` (`include/ctranslate2/generator.h:10`)
@@ -49,29 +42,34 @@ must provide `static create_from_model(const Model&)` (called in
 Each subclass is a thin veneer: e.g. `Translator::translate_batch_async` is just
 `post_examples<TranslationResult>(load_examples(...), ..., [options](replica, batch){ return run_translation(...); })`
 (`src/translator.cc:15-28`). Whisper skips `post_examples` (its inputs are feature
-tensors, not token streams) and calls `post`/`post_batch` directly (`src/models/whisper.cc:661,672`).
+tensors, not token streams) and calls `post`/`post_batch` directly (`src/models/whisper.cc:686,697`).
 
 ## 2. ModelLoader and the replica count
 
-`models::ModelLoader` (`models/model.h:211-227`) is a plain struct: `model_reader`,
+`models::ModelLoader` (`models/model.h:216-232`) is a class with all-public fields: `model_reader`,
 `device`, `device_indices = {0}`, `num_replicas_per_device = 1`, `compute_type`,
 `use_flash_attention`, `tensor_parallel`. `ModelLoader::load()`
-(`src/models/model.cc:824-896`) produces `device_indices.size() × num_replicas_per_device`
-entries (`:861`), and the sharing rule is explicit:
+(`src/models/model.cc:862-953`) produces `device_indices.size() × num_replicas_per_device`
+entries (`:898`), and the sharing rule is explicit:
 
 - The model is **loaded once** for the first device index, then `copy_to` for each further
-  device (`model.cc:866-870`).
+  device (`model.cc:903-907`).
 - All `num_replicas_per_device` replicas on one device index get **the same
-  `shared_ptr<const Model>`** (`model.cc:891-892`) — replicas on a device **share const
+  `shared_ptr<const Model>`** (`model.cc:949-950`) — replicas on a device **share const
   weight storage**; only cross-device replicas copy weights. (Header comment:
   "Replicas on the same device ID will reference the same model instance",
-  `models/model.h:216-217`.)
+  `models/model.h:222`.)
 
 `ReplicaPool::initialize_pool(model_loader, config)` calls `set_num_threads` _before_
 loading ("same number of computation threads should be used for loading and running",
-`replica_pool.h:236-241`), then builds one `ReplicaWorker<Replica>` per loaded model and a
+`replica_pool.h:248-258`), then builds one `ReplicaWorker<Replica>` per loaded model and a
 `ThreadPool` with queue cap `max_queued_batches` (default `4 × workers`,
-`replica_pool.h:251-255`). So `num_replicas() == _thread_pool->num_threads()` (`:110-112`).
+`replica_pool.h:273-278`). So `num_replicas() == _thread_pool->num_threads()` (`:119-121`).
+Loading and replica construction run on the _calling_ thread and may use `parallel_for`,
+which creates a CPU context that no `finalize()` ever releases — so `model_loader.load()`,
+the model-list `initialize_pool`, `set_models`, and the Python lazy `load_model` are each
+wrapped in a `CallingThreadContextGuard` that calls `destroy_context(Device::CPU)` on
+scope exit (`replica_pool.h:23-29`; `python/cpp/replica_pool.h:146`).
 
 ## 3. Job / JobQueue / Worker mechanics
 
@@ -83,28 +81,35 @@ loading ("same number of computation threads should be used for loading and runn
   drains to nullptr, ending workers.
 - `Worker::run` (`thread_pool.cc:109-124`): sets the `thread_local local_worker` pointer
   (`:97,110`), `initialize()`, loop `get→run`, `finalize()`. `ReplicaWorker::initialize`
-  sets device index + thread count + allocator (`replica_pool.h:339-347`); `idle()` is
-  `synchronize_stream(_device)` (`:349-353`); `finalize()` drops the replica and calls
-  `destroy_context` (`:355-359`).
+  sets device index + thread count + allocator (`replica_pool.h:364-372`); `idle()` is
+  `synchronize_stream_nothrow(_device)` (`:374-381`) — it runs outside any job, so a
+  throw would kill the worker thread and the process; an async failure is instead left
+  to surface on the next stream operation. Only `Device::MPS` has a genuinely non-throwing
+  path (`mps::synchronize_nothrow`, `src/devices.cc:234-242`); every other device falls
+  through to the throwing `synchronize_stream`. `finalize()` drops the replica and calls
+  `destroy_context` (`:383-387`).
 - A running job finds _its own_ replica via `ThreadPool::get_local_worker()`
-  (`thread_pool.cc:180-184`) → `ReplicaPool::get_thread_replica()` (`replica_pool.h:231-234`).
+  (`thread_pool.cc:180-184`) → `ReplicaPool::get_thread_replica()` (`replica_pool.h:243-246`).
 
 ## 4. The async contract: futures, exceptions, ordering
 
-Everything funnels into `BatchJob` (`replica_pool.h:268-298`): it owns N promises + one
+Everything funnels into `BatchJob` (`replica_pool.h:292-322`): it owns N promises + one
 function; `run()` calls the function once, and on exception **sets the same
-`exception_ptr` on every promise** (`:277-292`) — exceptions propagate to the caller
+`exception_ptr` on every promise** (`:300-315`) — exceptions propagate to the caller
 through `future.get()`, never crash the worker. Entry points:
 
-- `post<Result>(func)` → single future (`replica_pool.h:60-71`).
-- `post_batch<Result>(func, num_results)` → N futures from one job (`:76-87`).
+- `post<Result>(func)` → single future (`replica_pool.h:69-80`).
+- `post_batch<Result>(func, num_results)` → N futures from one job (`:85-96`).
 - `post_examples` → promises **created in original input order**, then matched to sorted
-  batches by `batch.example_index` (`:158-189`) — see batching-and-length-sorting.md.
+  batches by `batch.example_index` (`:169-201`) — see batching-and-length-sorting.md.
 - `consume_batches` — the streaming file path: reads `read_batch_size` ahead (default
-  `max_batch_size * 16`, `:210-211`), pops finished futures non-blocking between reads (`:198-225`).
+  `max_batch_size * 16`, `:222-223`), pops finished futures non-blocking between reads (`:210-237`).
 
 The synchronous variants (`translate_batch`, etc.) just `future.get()` in a loop
-(`src/translator.cc:53-60`). **Token streaming is NOT a separate API** — it's the
+(`get_results_from_futures`, `src/translator.cc:53-60`). Exception: device-resident
+`return_logits_vocab` results are only safe to read across threads because the replica
+syncs its stream before fulfilling the promise (#2188/#2210 — see
+`generator-and-language-model.md`). **Token streaming is NOT a separate API** — it's the
 `callback` field on the options structs (`std::function<bool(GenerationStepResult)>`,
 `include/ctranslate2/translation.h:85`, `generation.h:77`; greedy-search only; return
 `true` to stop early). `restore_batch_ids_in_callback` (`generation.h:119-133`) remaps the
@@ -112,10 +117,10 @@ callback's `batch_id` back through `example_index`. (There is no `long_callback`
 
 ## 5. Pool lifecycle beyond construction
 
-- `detach_models()` / `set_models()` (`replica_pool.h:114-137`) — pull the shared_ptrs out
+- `detach_models()` / `set_models()` (`replica_pool.h:125-149`) — pull the shared_ptrs out
   of all workers / push replacements in; **not thread-safe**; basis of the Python
-  `unload_model(to_cpu=True)` / `load_model` round-trip (`python/cpp/replica_pool.h:110-156`).
-- `clear_cache()` (`:139-148`) — calls `allocator->clear_cache()` per worker (CUDA caching
+  `unload_model(to_cpu=True)` / `load_model` round-trip (`python/cpp/replica_pool.h:110-157`).
+- `clear_cache()` (`:151-160`) — calls `allocator->clear_cache()` per worker (CUDA caching
   allocator trim).
 - Destruction: `~ThreadPool` closes the queue and joins all workers (`thread_pool.cc:148-152`);
   each worker's `finalize()` releases its replica on its own thread.
@@ -125,8 +130,9 @@ callback's `batch_id` back through `example_index`. (There is no `long_callback`
 - Metal is single-device, so `device_indices = {0}` and **all** replicas share one const
   `Model` — int8 weights are resident in `MTLBuffer`s once, regardless of `inter_threads`
   (the Qwen RSS numbers in `METAL_BENCHMARKS.md` are per-process, not per-replica).
-- `ReplicaWorker::idle()` → `synchronize_stream` is a full `metal::synchronize()` drain
-  whenever a worker finds the queue empty (see parallelism-and-thread-config.md's bridge).
+- `ReplicaWorker::idle()` → `synchronize_stream_nothrow` → (non-MPS, so) `synchronize_stream`
+  is a full `metal::synchronize()` drain (`src/metal/device.mm:516`, which reports no
+  errors) whenever a worker finds the queue empty (see parallelism-and-thread-config.md's bridge).
 - `ReplicaWorker::initialize`'s `get_allocator(_device)` is where each worker binds the
   Metal allocator — the `src/allocator.cc` early-return for `Device::METAL` (CLAUDE.md)
   makes this return real `MTLBuffer` allocation, not the CPU allocator.

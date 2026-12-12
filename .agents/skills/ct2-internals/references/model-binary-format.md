@@ -1,25 +1,12 @@
 ---
-title: "The CT2 model binary format"
-summary: >-
-  Specifies the serialized CT2 model directory the C++ loader reads and Python
-  converters write, a stable backward-compatible surface where every converted
-  model must keep loading and the reader rejects models newer than itself. A
-  model dir holds model.bin (weights plus alias table), config.json
-  (ModelConfig with tokens and quantization_type), vocabulary JSON (collapsed
-  to shared_vocabulary.json when identical), and extra registered files like
-  vmap.txt; scalar attributes are serialized as variables, not in config.json.
-  model.bin is little-endian: uint32 binary_version (currently 6), spec name
-  string, spec_revision, num_variables, then per variable
-  name/rank/dims/dtype_id/num_bytes/raw row-major data, then the alias table;
-  dtype_id order is pinned to the C++ DataType enum (float32, int8, int16,
-  int32, float16, bfloat16) and is append-only. It distinguishes the two
-  version numbers (file-format binary version with feature gates at >=2/3/4/5,
-  vs per-architecture spec revision), describes alias dedup (duplicate tensors
-  replaced by the survivor's name, sharing a shared_ptr at load), and notes
-  quantization is baked in by the writer with the loader twinning the same
-  127/amax logic.
-semantic_id: "zBowx43ir22Sw-15RtlJPac3oyvTwqsjCpX0m9z_xs4JD1gVd-8tWq04Hg1Ntp4Rii0k-936zY5-tQ2zxrx_oQ"
+topic_id: "v2:BFCJ"
+topic_path: "ct2-internals/model-format"
+semantic_id: "JRJy142AR2s7o8UL1Gttqbc3-djlQAAC"
+related_ids:
+  - "JQLTUYhuR-u0i0QD12F_6Lwj8PvH4AAI"
+  - "BUrS-5mkZuN141UY3njlmZ-34UA0QAAG"
 ---
+# The CT2 model binary format
 
 The serialized model directory the C++ loader reads and the Python converters write.
 
@@ -27,7 +14,7 @@ The serialized model directory the C++ loader reads and the Python converters wr
 > backward-compatibility guarantee (`docs/versioning.md` lists "Converted models" first):
 > every model ever produced by a converter must keep loading in newer CTranslate2
 > releases. Forward compatibility is explicitly **not** guaranteed — the loader rejects
-> models newer than itself (`check_version`, `model.cc:457-469`). Do not change the
+> models newer than itself (`check_version`, `model.cc:471-483`). Do not change the
 > writer or reader casually; additions must be gated on a new binary version.
 
 **Sources (both ends of the wire, all citations from real lines):**
@@ -41,21 +28,21 @@ The serialized model directory the C++ loader reads and the Python converters wr
 
 ## 1. What lives where in a model directory
 
-`ModelSpec.save` (`model_spec.py:364-380`) writes:
+`ModelSpec.save` (`model_spec.py:368-384`) writes:
 
 - **`model.bin`** — all weights + aliases, the binary described below
-  (`_serialize`, `model_spec.py:382-414`; reader constant `binary_file`, `model.cc:19`).
+  (`_serialize`, `model_spec.py:386-418`; reader constant `binary_file`, `model.cc:23`).
 - **`config.json`** — the `ModelConfig` as pretty JSON (`save_as_json`,
-  `model_spec.py:311-320`); parsed into `model->config` at load (`model.cc:613-617`).
+  `model_spec.py:315-324`); parsed into `model->config` at load (`model.cc:627-631`).
   Tokens (`bos_token`…), behavior flags, and `quantization_type` live here.
 - **vocabulary JSON files** — written by the spec subclasses, not the base:
   seq2seq specs save `source_vocabulary.json` / `target_vocabulary.json`, **collapsed to a
   single `shared_vocabulary.json` when all vocabularies are identical**
-  (`SequenceToSequenceModelSpec.save`, `model_spec.py:538-549`); language models save
-  `vocabulary.json` (`model_spec.py:612-617`); `_save_vocabulary` is a plain JSON token
-  list (`model_spec.py:620-624`).
+  (`SequenceToSequenceModelSpec.save`, `model_spec.py:542-553`); language models save
+  `vocabulary.json` (`model_spec.py:616-621`); `_save_vocabulary` is a plain JSON token
+  list (`model_spec.py:624-628`).
 - **extra registered files** — copied verbatim via `register_file`
-  (`model_spec.py:354-362`), e.g. the vocabulary map `vmap.txt` (`model_spec.py:504-510`).
+  (`model_spec.py:358-366`), e.g. the vocabulary map `vmap.txt` (`model_spec.py:508-514`).
 
 Scalar model attributes are **not** in config.json — they are serialized as variables
 (bools → int8, strings → int8 arrays; `LayerSpec.validate`, `model_spec.py:114-133`) and
@@ -63,14 +50,15 @@ read back through `Model::get_attribute` (`model.h:127-141`).
 
 ## 2. `model.bin` layout
 
-Writer (`_serialize`, `model_spec.py:392-414`) and reader (`Model::load`,
-`model.cc:586-658` + `763-774`) agree on, in order (all little-endian `struct` packing;
+Writer (`_serialize`, `model_spec.py:396-418`) and reader (`Model::load`,
+`model.cc:600-695` + `800-811`) agree on, in order (all little-endian `struct` packing;
 strings are `uint16 length+1`, UTF-8 bytes, then a NUL — `_write_string`,
-`model_spec.py:394-397`, mirrored by `consume<std::string>`, `model.cc:80-87`):
+`model_spec.py:398-401`, mirrored by `consume<std::string>`, `model.cc:84-92`, which
+rejects a zero length):
 
 ```text
 uint32   binary_version            # CURRENT_BINARY_VERSION = 6 (model_spec.py:25; model.h:20)
-string   spec name                 # [v>=2] e.g. "TransformerSpec" -> create_model (model.cc:596-605)
+string   spec name                 # [v>=2] e.g. "TransformerSpec" -> create_model (model.cc:610-619)
 uint32   spec_revision             # [v>=2]
 uint32   num_variables
 repeat num_variables:
@@ -87,31 +75,37 @@ repeat num_aliases:
 ```
 
 - `dtype_id` order is pinned to the C++ `DataType` enum: `float32, int8, int16, int32,
-float16, bfloat16` (`_dtype_to_type_id`, `model_spec.py:280-289`; enum at
+float16, bfloat16` (`_dtype_to_type_id`, `model_spec.py:284-293`; enum at
   `types.h:16-23`). Adding an enum value mid-list would corrupt every existing model —
   append only.
 - Pre-v4 files stored `uint8 item_size` + `uint32 num_elements` instead; the reader keeps
   the "old (and flawed)" item-size→dtype guess (`get_dtype_from_item_size`,
-  `model.cc:426-438`, dispatched at `model.cc:647-655`).
-- The reader streams each variable's bytes directly into a `StorageView` buffer
-  (`model.cc:657-658`); truncated files fail with position info (`report_stream_error`,
-  `model.cc:43-51`).
+  `model.cc:440-452`, dispatched at `model.cc:660-668`).
+- Before allocating, the reader checks each variable's header for consistency: shape
+  product overflow, `num_bytes == elements × item_size`, and `num_bytes` ≤ bytes left in
+  the stream (via `tellg`/`seekg(end)`, `model.cc:670-692`, #2091). A corrupt or truncated
+  header then fails with "invalid payload size/shape" instead of a huge allocation. The
+  bytes are then read by the virtual `Model::load_variable` hook (`model.cc:694-695`).
+  The default `consume`s straight into a `StorageView` buffer (`model.cc:182-187`); a
+  model may serve storage differently, e.g. Drama 3's mmap'd experts
+  (`weight-loading-and-conversion.md` §1). Short reads still fail with position info
+  (`report_stream_error`, `model.cc:47-55`).
 
 ## 3. Two version numbers, two jobs
 
 - **binary version** (file-format): bumped when the byte layout or load-time semantics
-  change. Feature gates in the reader: ≥2 spec name/revision (`model.cc:598-603`), ≥3
-  aliases (`model.cc:764`), ≥4 explicit dtype ids (`model.cc:647`), ≥5
+  change. Feature gates in the reader: ≥2 spec name/revision (`model.cc:612-617`), ≥3
+  aliases (`model.cc:801`), ≥4 explicit dtype ids (`model.cc:660`), ≥5
   round-before-cast quantization (`round_before_cast_in_quantization`, `model.h:87-89`).
   Current is 6 on both ends (`model_spec.py:25`, `model.h:20`).
 - **spec revision** (per-architecture weights layout): `ModelSpec.revision`
-  (`model_spec.py:336-343`) is "incremented each time the weights layout of the model is
+  (`model_spec.py:340-347`) is "incremented each time the weights layout of the model is
   changed (e.g. a weight is renamed)". The C++ counterpart is
-  `Model::current_spec_revision` (default 1, `model.cc:166-168`), overridden per model.
-  `check_version` runs on **both** numbers (`model.cc:593-594`, `611`): saved ≤ current,
+  `Model::current_spec_revision` (default 1, `model.cc:172-174`), overridden per model.
+  `check_version` runs on **both** numbers (`model.cc:607-608`, `625`): saved ≤ current,
   i.e. new code reads old models, never the reverse. Handling an old revision means the
   model subclass remaps names — the `register_variable*` hooks are virtual for exactly
-  this (`model.h:164-168`).
+  this (`model.h:166-168`).
 
 ## 4. Aliases — dedup on disk, shared pointers in memory
 
@@ -119,22 +113,22 @@ The converter dedups identical tensors before writing: `_alias_variables`
 (`model_spec.py:169-189`) compares variables pairwise (element-wise `equal`, keeping the
 alphabetically-first copy) and replaces duplicates' values with the **name string** of the
 survivor; `_serialize` splits string-valued entries into the alias table
-(`model_spec.py:384-390`, written at `411-414`). Typical case: tied input/output
+(`model_spec.py:388-394`, written at `415-418`). Typical case: tied input/output
 embeddings stored once. (`SKIP_CREATING_ALIAS` exempts the rotary scaling factors,
 `model_spec.py:38`.) At load, an alias becomes a second map entry sharing the target's
-`shared_ptr<StorageView>` (`register_variable_alias`, `model.cc:276-281`), and the loader
-speculatively aliases `{alias}_scale` / `{alias}_zero` too (`model.cc:769-772`) so
+`shared_ptr<StorageView>` (`register_variable_alias`, `model.cc:290-295`), and the loader
+speculatively aliases `{alias}_scale` / `{alias}_zero` too (`model.cc:806-809`) so
 quantized aliased weights keep their scales.
 
 ## 5. Quantization is baked in by the writer
 
 `ModelSpec.optimize(quantization=...)` runs alias detection then `_quantize`
-(`model_spec.py:262-273`): weights with a sibling `{name}_scale` attribute get per-row
+(`model_spec.py:266-277`): weights with a sibling `{name}_scale` attribute get per-row
 int8 scales `127 / amax(|row|)` (conv 3D weights reshaped to 2D around the scale
-computation, `model_spec.py:229-242`) or the int16 global scale (`model_spec.py:209-221`).
+computation, `model_spec.py:230-248`) or the int16 global scale (`model_spec.py:210-223`).
 Accepted type strings are `ACCEPTED_MODEL_TYPES` (`model_spec.py:27-36`). The C++ loader
 reproduces "the same quantization logic as in model_spec.py" when it must re-quantize at
-load (`model.cc:325-328`) — the two ends are deliberately twinned; change one, change both.
+load (`model.cc:339-342`) — the two ends are deliberately twinned; change one, change both.
 
 ### Relevance to the Metal backend
 

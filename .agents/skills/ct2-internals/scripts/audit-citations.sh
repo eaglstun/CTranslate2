@@ -27,7 +27,7 @@ REPO="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)" || {
   echo "not in a git repo" >&2; exit 255; }
 SKILL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 REF_DIR="$SKILL_DIR/references"
-[[ -d "$REF_DIR" ]] || { echo "no references/ dir at $REF_DIR" >&2; exit 255; }
+[[ -d "$REF_DIR" ]] || { echo "no references dir at $REF_DIR" >&2; exit 255; }
 
 # Include roots a bare `metal/primitives.h` / `softmax.cc` citation may resolve against.
 ROOTS=("" "src/" "include/ctranslate2/" "include/" "python/" "tests/")

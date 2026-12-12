@@ -1,20 +1,12 @@
 ---
-title: "Dispatch & Op Implementation"
-summary: >-
-  Explains how CTranslate2 ops are structured and dispatched on device and
-  dtype at runtime, using SoftMax as the worked example. It details the 4-file
-  pattern (flag-free header in include/, .cc doing input checks plus dispatch,
-  _cpu.cc/_gpu.cu providing compute<D,T> specializations) and the dispatch
-  macros in device_dispatch.h/type_dispatch.h/dispatch.h: DEVICE_CASE and
-  TYPE_CASE introduce constexpr/typedef bindings inside a runtime switch, and
-  DEVICE_AND_FLOAT_DISPATCH restricts to float unless CUDA forces fp16/bf16 to
-  Device::CUDA. The central Metal fact: METAL_DEVICE_CASE binds constexpr
-  Device D = Device::CPU (calling metal::flush first) so CPU primitives run on
-  unified-memory buffers without instantiating primitives<Device::METAL> at
-  ~50 sites; a real GPU kernel is reached only by targeted operator()-level
-  routing checking x.device()==METAL and returning before generic dispatch.
-semantic_id: "yxqYwgmrkm2Wsaz9QllpHLUgoWuTyqElCpXkGpTnw94WLUkD9-svHw2wal11y68KICis8sbwjY56haS_h7U9pQ"
+topic_id: "v2:BNCN"
+topic_path: "ct2-internals/device-runtime"
+semantic_id: "AwLfy4gBBu48O87IcGdtrDUrrjFDMAAJ"
+related_ids:
+  - "IVLTyoiEBuS8Iw2IWE5tzLMxpznH4AAL"
+  - "JQryQhiEHqS8Y92JQkQ1aDMm5nFv8AAO"
 ---
+# Dispatch & Op Implementation
 
 How CTranslate2 ops are structured and how they dispatch on device + dtype at runtime.
 
@@ -27,10 +19,12 @@ How CTranslate2 ops are structured and how they dispatch on device + dtype at ru
 - `src/ops/softmax.cc` (input checks + dispatch + Metal targeted routing)
 - `src/ops/softmax_cpu.cc` (CPU impl)
 - `src/ops/softmax_gpu.cu` (CUDA impl)
+- `src/ops/softmax_mps.cc` (MPS impl)
+- `src/mps/ops_stubs.mm` (throwing MPS stubs for unported ops)
 
 ---
 
-## 1. The 4-file op pattern
+## 1. The 4-file op pattern (5 with MPS)
 
 Each op is split so the header in `include/` carries **no compilation flags** — the library is meant to be embedded, so backend selection (`WITH_CUDA`, `WITH_METAL`, ISA flags) must not leak into public headers. Flags live only in `.cc`/`.cu` files.
 
@@ -39,6 +33,7 @@ include/ctranslate2/ops/softmax.h   # interface — NO compile flags
 src/ops/softmax.cc                  # input checks + dispatch on device & dtype
 src/ops/softmax_cpu.cc              # CPU implementation
 src/ops/softmax_gpu.cu              # CUDA implementation
+src/ops/softmax_mps.cc              # MPS implementation (usually *_mps.mm), only under WITH_MPS
 ```
 
 **Header (`include/ctranslate2/ops/softmax.h`)** — pure interface. The compute kernel is a private templated method `compute<D, T>`; the header never names a device backend or guards anything with `#ifdef`:
@@ -62,7 +57,9 @@ private:
 
 **`.cc`** — does input validation + the `DEVICE_AND_FLOAT_DISPATCH` (or similar) macro that resolves `<D, T>` at runtime, plus any targeted GPU routing (see §4). This is the only file that may `#include "dispatch.h"` and `#ifdef CT2_WITH_METAL`.
 
-**`_cpu.cc` / `_gpu.cu`** — each provides a template specialization of `compute<D, T>` and explicitly instantiates it for its device/types. CPU instantiates `Device::CPU` (`softmax_cpu.cc:23-29`, only `float`); CUDA instantiates `Device::CUDA` for `float`, `float16_t`, `bfloat16_t` (`softmax_gpu.cu:33-40`). The CPU path further dispatches over runtime ISA via `CPU_ISA_DISPATCH` (`softmax_cpu.cc:15`).
+**`_cpu.cc` / `_gpu.cu`** — each provides a template specialization of `compute<D, T>` and explicitly instantiates it for its device/types. CPU instantiates `Device::CPU` (`softmax_cpu.cc:23-29`, only `float`); CUDA instantiates `Device::CUDA` for `float`, `float16_t`, `bfloat16_t` (`softmax_gpu.cu:33-41`). The CPU path further dispatches over runtime ISA via `CPU_ISA_DISPATCH` (`softmax_cpu.cc:15`).
+
+**`_mps.mm` / `_mps.cc`** (upstream's `Device::MPS` backend) — same shape: a `compute<Device::MPS, T>` specialization plus explicit instantiations (`SoftMax::compute<Device::MPS, T>`, `softmax_mps.cc:62`). Because MPS is a real `DEVICE_CASE` (§2), *every* op the generic dispatch can reach must have an MPS definition to link; ops not ported yet get throwing stubs (`THROW_MPS`, `src/mps/ops_stubs.mm:19`) — e.g. `FlashAttention::compute<Device::MPS>`. MPS ops need no `operator()`-level routing: the generic `DEVICE_*_DISPATCH` reaches them.
 
 ---
 
@@ -73,7 +70,7 @@ The runtime trick throughout: a `switch` on a runtime enum (`Device` / `DataType
 ### `DEVICE_CASE` / `DEVICE_DISPATCH` (`device_dispatch.h`)
 
 ```cpp
-// device_dispatch.h:17-22
+// device_dispatch.h:13-18
 #define DEVICE_CASE(DEVICE, STMT)               \
   case DEVICE: {                                \
     constexpr Device D = DEVICE;                \
@@ -83,25 +80,19 @@ The runtime trick throughout: a `switch` on a runtime enum (`Device` / `DataType
 ```
 
 ```cpp
-// device_dispatch.h:49-63 — CUDA-off vs CUDA-on form
-#ifndef CT2_WITH_CUDA
+// device_dispatch.h:95-103 — no CUDA, no MPS (e.g. a Metal-only build)
 #  define DEVICE_DISPATCH(DEVICE, STMTS)                \
   switch (DEVICE) {                                     \
+    METAL_DEVICE_CASE(SINGLE_ARG(STMTS))                \
     UNSUPPORTED_DEVICE_CASE(Device::CUDA)               \
-    METAL_DEVICE_CASE(SINGLE_ARG(STMTS))                \
+    UNSUPPORTED_DEVICE_CASE(Device::MPS)                \
     DEVICE_CASE(Device::CPU, SINGLE_ARG(STMTS))         \
   }
-#else
-#  define DEVICE_DISPATCH(DEVICE, STMTS)                \
-  switch (DEVICE) {                                     \
-    DEVICE_CASE(Device::CUDA, SINGLE_ARG(STMTS))        \
-    METAL_DEVICE_CASE(SINGLE_ARG(STMTS))                \
-    DEVICE_CASE(Device::CPU, SINGLE_ARG(STMTS))         \
-  }
-#endif
 ```
 
-`UNSUPPORTED_DEVICE_CASE` throws at runtime (`device_dispatch.h:11-15`); `SINGLE_ARG(...)` is `__VA_ARGS__`, used to pass comma-containing statements through the macro intact (`device_dispatch.h:24`).
+There are four variants of `DEVICE_DISPATCH` (`device_dispatch.h:50-103`), chosen by `CT2_WITH_CUDA` × `CT2_WITH_MPS`: each enabled backend gets a real `DEVICE_CASE(Device::CUDA/MPS, ...)`, each disabled one an `UNSUPPORTED_DEVICE_CASE`; `METAL_DEVICE_CASE` is always first. The CUDA+MPS variant (`:50-64`) is dead in practice — CMake rejects `WITH_MPS` together with CUDA/HIP (`CMakeLists.txt:874-876`); `WITH_METAL` and `WITH_MPS` *can* be combined. Each variant also defines **`GPU_DEVICE_DISPATCH`** (e.g. `:73-79`): the same switch with CPU and METAL unsupported, used only by the fp16/bf16 branch of `DEVICE_AND_FLOAT_DISPATCH` below.
+
+`UNSUPPORTED_DEVICE_CASE` throws at runtime (`device_dispatch.h:7-11`); `SINGLE_ARG(...)` is `__VA_ARGS__`, used to pass comma-containing statements through the macro intact (`device_dispatch.h:20`).
 
 ### `TYPE_CASE` / `TYPE_DISPATCH` (`type_dispatch.h`)
 
@@ -135,10 +126,10 @@ The runtime trick throughout: a `switch` on a runtime enum (`Device` / `DataType
   DEVICE_DISPATCH(DEVICE, TYPE_DISPATCH(TYPE, (STMTS)))
 ```
 
-`DEVICE_AND_FLOAT_DISPATCH(NAME, DEVICE, TYPE, STMTS)` is the float-restricted variant used by softmax. It has two forms gated on `CT2_WITH_CUDA` (`dispatch.h:15-43`). Without CUDA, only `float` is allowed and anything else hits `NON_FLOAT_CASE` which throws `"<NAME> only supports float types"` (`dispatch.h:10-12`):
+`DEVICE_AND_FLOAT_DISPATCH(NAME, DEVICE, TYPE, STMTS)` is the float-restricted variant used by softmax. It has two forms gated on `!CT2_WITH_CUDA && !CT2_WITH_MPS` (`dispatch.h:15-41`). Without either GPU backend, only `float` is allowed and anything else hits `NON_FLOAT_CASE` which throws `"<NAME> only supports float types"` (`dispatch.h:10-12`):
 
 ```cpp
-// dispatch.h:17-21 (CUDA-off)
+// dispatch.h:17-21 (no CUDA, no MPS)
 #  define DEVICE_AND_FLOAT_DISPATCH(NAME, DEVICE, TYPE, STMTS)          \
   switch (TYPE) {                                                       \
     TYPE_CASE(float, DEVICE_DISPATCH(DEVICE, (STMTS)))                  \
@@ -146,7 +137,7 @@ The runtime trick throughout: a `switch` on a runtime enum (`Device` / `DataType
   }
 ```
 
-With CUDA, `float16_t` / `bfloat16_t` are additionally accepted but **forced** to `constexpr Device D = Device::CUDA`, throwing if the device isn't CUDA (`dispatch.h:25-41`) — half precision is GPU-only.
+With CUDA or MPS, `float16_t` / `bfloat16_t` are additionally accepted: they throw `"FP16 <NAME> is only supported on GPU"` unless the device is CUDA or MPS, then go through `GPU_DEVICE_DISPATCH` to bind `D` to whichever of the two it is (`dispatch.h:25-39`) — half precision is GPU-only on this path.
 
 So `DEVICE_AND_FLOAT_DISPATCH` switches on dtype first, then (for `float`) nests a `DEVICE_DISPATCH` to bind `D`. The net effect: both `D` and `T` become `constexpr`/typedef'd names usable to instantiate `compute<D, T>`.
 
@@ -176,10 +167,12 @@ Metal is **not** a real `DEVICE_CASE`. It binds `constexpr Device D = Device::CP
 
 Two consequences:
 
-- When `CT2_WITH_METAL` is undefined, `Device::METAL` is an explicit unsupported (throwing) case — this also silences `-Wswitch` (`device_dispatch.h:33,46`).
-- When defined, the case first calls `ctranslate2::metal::flush()` (coherence point — flush pending GPU work so the CPU reference reads up-to-date data) then runs the CPU kernel with `D = Device::CPU`. `metal/utils.h` is included for this (`device_dispatch.h:7-9`).
+- When `CT2_WITH_METAL` is undefined, `Device::METAL` is an explicit unsupported (throwing) case — this also silences `-Wswitch` (`device_dispatch.h:32-33`, `:46`).
+- When defined, the case first calls `ctranslate2::metal::flush()` (coherence point — flush pending GPU work so the CPU reference reads up-to-date data) then runs the CPU kernel with `D = Device::CPU`. `metal/utils.h` is included for this (`device_dispatch.h:22-24`).
 
 A real GPU kernel is reached **only** by targeted routing earlier in the op (§4), not through this case.
+
+**Contrast — `Device::MPS` is the opposite design.** Upstream's second Apple backend *is* a real `DEVICE_CASE` (`device_dispatch.h:70`), so it pays the cost Metal avoids: a full `primitives<Device::MPS>` (`src/mps/primitives.mm`), a `compute<Device::MPS,T>` for every reachable op (`src/ops/*_mps.mm`), throwing stubs for the rest (`src/mps/ops_stubs.mm`), and its own allocator. Unported ops therefore fail loudly on MPS instead of falling back to the CPU reference.
 
 ---
 
@@ -205,15 +198,15 @@ if (x.device() == Device::METAL
 }
 ```
 
-This calls a `metal::` entry point (declared via `metal/primitives.h`, included at `softmax.cc:5-7`) and **returns before** reaching the generic dispatch. fp16 is handled here on GPU even though the CUDA-style float dispatch would otherwise reject fp16 on non-CUDA devices.
+This calls a `metal::` entry point (declared via `metal/primitives.h`, included at `softmax.cc:5-7`) and **returns before** reaching the generic dispatch. fp16 is handled here on GPU even though the CUDA-style float dispatch would otherwise reject fp16 on devices other than CUDA/MPS.
 
-4. **Generic dispatch** (`softmax.cc:65`) for CPU and CUDA:
+4. **Generic dispatch** (`softmax.cc:65`) for CPU, CUDA and MPS:
 
 ```cpp
 DEVICE_AND_FLOAT_DISPATCH("SoftMax", x.device(), x.dtype(), (compute<D, T>(x, lengths, y)));
 ```
 
-This expands (via §2) to a dtype switch around a device switch, binding `D` and `T` and instantiating `SoftMax::compute<D, T>`. The matching specialization lives in `softmax_cpu.cc` (`compute<Device::CPU, T>`, then `CPU_ISA_DISPATCH` into `cpu::softmax<ISA>`) or `softmax_gpu.cu` (`compute<Device::CUDA, T>` → `softmax_kernel` on the CUDA stream).
+This expands (via §2) to a dtype switch around a device switch, binding `D` and `T` and instantiating `SoftMax::compute<D, T>`. The matching specialization lives in `softmax_cpu.cc` (`compute<Device::CPU, T>`, then `CPU_ISA_DISPATCH` into `cpu::softmax<ISA>`) or `softmax_gpu.cu` (`compute<Device::CUDA, T>` → `softmax_kernel` on the CUDA stream), or `softmax_mps.cc` (`compute<Device::MPS, T>`).
 
 ---
 

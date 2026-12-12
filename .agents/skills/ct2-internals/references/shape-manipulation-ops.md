@@ -1,19 +1,12 @@
 ---
-title: "Shape-Manipulation Ops"
-summary: >-
-  The data-movement op family the decode loop lives on, with semantics and one
-  load-bearing call site each: Concat (re-materializes the KV cache every
-  decode step), Split (un-fuses the QKV projection after one GEMM, GQA-aware
-  sizes), Transpose (the {0,2,1,3} head layout flip, a materialized copy not a
-  stride trick), Tile (GQA head replication in replicate_heads), Slide
-  (sliding-window attention dropping the oldest timestep), Gather (embedding
-  lookup and beam/batch reordering), and metadata-only Squeeze/Unsqueeze.
-  Metal relevance: Concat/Split/Slide route to the generic
-  ct2_strided_copy_bytes kernel keeping KV-cache append off the CPU, Gather
-  has a kernel for the axis==batch_dims case, but Transpose and Tile have no
-  Metal routing and run the CPU reference on unified memory.
-semantic_id: "yxyy5grKmm-T0S1NxP0qnIc6qWuThqszCBVlG-y9xuYmjckFba-tWo25eo09r8daJC0s-s3ZhY5-vZ3_Bvg9oQ"
+topic_id: "v2:BCJB"
+topic_path: "ct2-internals/batching-ops"
+semantic_id: "Agpf5xhALqPQcAnMwG4oPJY66SnDgAAC"
+related_ids:
+  - "gxL2cgiEDyocIwXM0Ow4DP8QoDs3oAAC"
+  - "IBrO0wnBIiMeIwXJuaYtnJ-D4Xl3wAAF"
 ---
+# Shape-Manipulation Ops
 
 The data-movement family the decode loop lives on: Concat, Split, Transpose, Tile, Slide,
 Gather, Squeeze/Unsqueeze. A map of semantics + the one load-bearing call site each — not an
@@ -35,15 +28,15 @@ Variadic `(const std::vector<const StorageView*>& inputs, StorageView& output)`.
 axis allowed; output shape = inputs' shape with `dim(axis)` summed (`concat.cc:12-29`). All
 inputs must share rank and non-axis dims (asserted).
 
-**Load-bearing fallback site: the KV cache.** The generic path appends one timestep:
+**Load-bearing site: the KV cache.** Each decode step appends one timestep:
 `ops::Concat concat_op(_cache_time_dim)` then `concat_op({&tmp, &keys_proj}, *cached_keys)`
-(`src/layers/attention.cc:538-543`) — the cache is _re-materialized_ every step (the old cache
-moves into a scratch view, then old+new are concatenated). Also merges decoder self K/V with
-encoder memory K/V along time (`attention.cc:740-742`).
-
-Supported fused Metal decode shapes bypass this fallback with a capacity-strided cache and
-`metal::kv_cache_append`; see `attention-and-kv-cache.md`. Concat remains active for all
-other backends and attention variants.
+(`MultiHeadAttention::operator()`, `src/layers/attention.cc:951-956`) — the cache is
+_re-materialized_ every step (the old cache moves into a scratch view, then old+new are
+concatenated). Exception: on Metal the fork uses a capacity-strided cache that appends in place
+via `metal::kv_cache_append`/`kv_cache_grow` and skips Concat entirely (`attention.cc:848-941`;
+gated on fp32/fp16, no sliding window/relative/ALiBi/returned attention). Concat also merges
+decoder self K/V with encoder memory K/V along time in `forward_merged` (`time_concat`,
+`attention.cc:1163-1167`).
 
 ## Split — `Split(axis [, sizes], no_copy)`
 
@@ -55,8 +48,8 @@ validated at `split.cc:49-62`). Convenience 2-way/3-way overloads (`split.cc:29-
 
 **Load-bearing site: un-fusing the QKV projection.** Self-attention does one fused GEMM then
 `ops::Split(2, {_num_heads * _d_head, _num_heads_kv * _d_head, _num_heads_kv * _d_head})`
-(GQA-aware sizes, `attention.cc:482`) or an even `ops::Split(1)(fused_proj, q, k, v)`
-(`attention.cc:512`).
+(GQA-aware sizes, `attention.cc:787`) or an even `ops::Split(1)(fused_proj, q, k, v)`
+(`attention.cc:817`).
 
 ## Transpose — `Transpose(perm)`
 
@@ -67,16 +60,17 @@ rank ≤ 1 is a copy (`transpose.cc:14-17`). The 2D case is the
 classic matrix transpose fast path (`transpose.h:19-21`).
 
 **Load-bearing site:** the head layout flip `{0, 2, 1, 3}` used by both `split_heads` and
-`combine_heads` — a single static op instance (`attention.cc:167`).
+`combine_heads` — a single static op instance (`transpose_op`, `attention.cc:180`).
 
 ## Tile — `Tile(axis, num_tiles)`
 
 Repeats the tensor along `axis`: output `dim(axis) *= num_tiles`, implemented as
-`outer_size × inner_size` block copies (`tile.cc:14-37`). In-place overload moves through a
-clone (`tile.cc:39-42`).
+`outer_size × inner_size` block copies (`tile.cc:14-47`). `num_tiles == 1` is an identity
+short-circuit — a copy out-of-place, a no-op in place, no allocation (`tile.cc:22-30,50-56`);
+otherwise the in-place overload moves through a clone (`tile.cc:57-58`).
 
 **Load-bearing site: GQA head replication.** `replicate_heads` expands KV heads to match query
-heads: `expand_dims(2)`, `ops::Tile(2, repeats)(x)`, reshape (`attention.cc:288-292`) — a copy,
+heads: `expand_dims(2)`, `ops::Tile(2, repeats)(x)`, reshape (`attention.cc:445-449`) — a copy,
 but one Tile, not a loop.
 
 ## Slide — `Slide(axis, index, size, no_copy)`
@@ -87,9 +81,9 @@ The windowing op: output = input with `dim(axis)` replaced by `[index, index+siz
 
 **Load-bearing site: sliding-window attention.** During decode, once the cache exceeds
 `_sliding_window`, the oldest timestep is dropped: `ops::Slide slide_op(2, 1,
-cached_keys->shape()[2] - 1)` (`attention.cc:545-552`); after prefill the cache is trimmed to
-the last `_sliding_window` tokens (`attention.cc:584-592`). Also slices per-rank position
-bias under tensor parallelism (`attention.cc:251-254`).
+cached_keys->shape()[2] - 1)` (`attention.cc:958-965`); after prefill the cache is trimmed to
+the last `_sliding_window` tokens (`attention.cc:1001-1009`). Also slices per-rank position
+bias under tensor parallelism (`attention.cc:398-399`).
 
 ## Gather — `Gather(axis = 0, batch_dims = 0)`
 
@@ -109,7 +103,7 @@ through a clone.
   indices — `gather_beam_flat` (`src/decoding.cc:13-17`) and
   `DecoderState` reordering `ops::Gather()(value, beam_indices)`
   (`src/layers/decoder.cc:35-53`); finished-hypothesis pruning gathers the live batches
-  (`decoding.cc:683-700`).
+  (`gather(gather_indices, active_beams)` + `gather_beam_flat`, `decoding.cc:700-705`).
 
 ## Squeeze / Unsqueeze — header-only metadata ops
 
@@ -121,15 +115,22 @@ ever**. `StorageView::expand_dims` is the inline equivalent used by `replicate_h
 ### Relevance to the Metal backend
 
 - Concat, Split, and Slide all route Metal-resident data to one generic GPU kernel,
-  `metal::strided_copy` (`ct2_strided_copy_bytes`, `kernels_msl.h:873`) — see the Metal
+  `metal::strided_copy` (`ct2_strided_copy_bytes`, `kernels_msl.h:1420`) — see the Metal
   blocks in `concat.cc:31-55`, `split.cc:80-104`, `slide.cc:41-63`. This is what keeps the
   per-token KV-cache append off the CPU.
 - Gather has a GPU kernel for the `axis == batch_dims` case (`gather.cc:89-106`,
-  `ct2_gather_bytes` at `kernels_msl.h:886`) — covers embedding lookup and beam reorder;
+  `ct2_gather_bytes` at `kernels_msl.h:1437`) — covers embedding lookup and beam reorder;
   other axes fall through to CPU-ref.
-- Transpose and Tile have **no** Metal routing: they run the CPU reference on unified memory
-  via `METAL_DEVICE_CASE` (`transpose.cc:42`, `tile.cc:35-36`). Tile only matters at GQA
-  setup; Transpose (head split/combine) is a known per-step CPU cost.
+- Transpose has a native Metal permute kernel for rank ≤ 4 and 1/2/4-byte elements, dispatched
+  on element width rather than dtype (`metal::transpose`, `transpose.cc:48-79`; generic dispatch
+  at `:82`). It replaced a CPU-reference Transpose that drained the GPU queue ~4× per layer per
+  token in beam-search decode (M17).
+- Tile has **no** Metal routing: it runs the CPU reference on unified memory via
+  `METAL_DEVICE_CASE` (`tile.cc:45-46`). It only matters at GQA setup and beam expansion.
+- Contrast: upstream's `Device::MPS` (a real `DEVICE_CASE`) has per-op
+  `compute<Device::MPS, T>` for Concat/Split/Slide/Gather/Tile (`src/ops/{concat,split,slide,
+  gather,tile}_mps.mm`) and Transpose via `primitives<Device::MPS>::transpose_*`
+  (`src/mps/primitives.mm:513`).
 - Squeeze/Unsqueeze are metadata-only and device-irrelevant.
 - Per-op dispatch cost of this family in the decode loop is the apple-silicon skill's
   `dispatch-overlap-and-perf-model.md`.
