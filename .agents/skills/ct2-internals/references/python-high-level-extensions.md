@@ -1,22 +1,12 @@
 ---
-title: "Python high-level extensions (extensions.py)"
-summary: >-
-  The pure-Python conveniences monkey-patched onto the compiled
-  Translator/Generator in python/ctranslate2/extensions.py, answering which
-  methods are Python vs C++ pybind11 bindings. register_extensions setattrs
-  exactly seven methods: translate_iterable, score_iterable,
-  generate_iterable, generate_tokens (both classes), and
-  async_generate_tokens. Details the generate_tokens callback-to-queue-to-
-  generator bridge: it forces asynchronous=True and beam_size=1 (hence
-  streaming is greedy-only), the C++ worker thread pushes
-  GenerationStepResults onto a queue.Queue, a daemon thread drains
-  AsyncResults for exceptions, and GeneratorExit sets generator_closed so the
-  next callback returns True to stop decoding gracefully. Also covers
-  _process_iterable's 16x read-ahead prefetch and _batch_iterator's examples-
-  vs-tokens batching, and settles that batch/file/load methods are C++
-  bindings.
-semantic_id: "yRywo4vro22S03lpZulflKcoI-uRT6shCldkCZS0ps_qKbmO5c-NXqc4ui0t5o8bhm0kus_57Y5e_c2fB7z8ow"
+topic_id: "v2:BDMO"
+topic_path: "ct2-internals/python-bindings"
+semantic_id: "ZQLzgYtjZ6_Am0WD5ifXvL-t9drNYAAL"
+related_ids:
+  - "JQLTUYhuR-u0i0QD12F_6Lwj8PvH4AAI"
+  - "JRJy142AR2s7o8UL1Gttqbc3-djlQAAC"
 ---
+# Python high-level extensions (extensions.py)
 
 The pure-Python conveniences monkey-patched onto the compiled `Translator`/`Generator`
 classes — the file that answers "is this feature C++ or Python?". Everything listed
@@ -31,7 +21,7 @@ classes is a pybind11 binding (`python-bindings-architecture.md`).
 ## 1. Registration and the full surface
 
 `register_extensions()` (`extensions.py:19-27`) runs at package import
-(`python/ctranslate2/__init__.py:46-50`) and `setattr`s seven methods:
+(`python/ctranslate2/__init__.py:59-63`) and `setattr`s seven methods:
 
 | Method                            | On         | Built on (C++ binding) | Def            |
 | --------------------------------- | ---------- | ---------------------- | -------------- |
@@ -81,7 +71,7 @@ comment admits it: without yielding control the event loop never runs the consum
 (`itertools.zip_longest`, `:534` — a length mismatch surfaces as `None` and raises in
 `_batch_iterator:584-585`), force `asynchronous=True`, and prefetch with
 `read_batch_size = max_batch_size * 16` (`:544`) — deliberately the same read-ahead
-the C++ file loop uses (`include/ctranslate2/replica_pool.h:211`). Results live in a
+the C++ file loop uses (`consume_batches`, `include/ctranslate2/replica_pool.h:223`). Results live in a
 `collections.deque` of async handles; it yields `popleft().result()` only while
 `queue[0].done()` (`:550-551`), so order is preserved and the consumer never blocks on
 an out-of-order future while there's reading left to do.

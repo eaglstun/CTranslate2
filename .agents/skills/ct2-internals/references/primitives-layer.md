@@ -1,23 +1,12 @@
 ---
-title: "The primitives<Device> layer"
-summary: >-
-  The primitives<Device> layer — CT2's BLAS-like substrate below ops and above
-  ISA kernels, a single templated struct of static methods operating on raw
-  typed pointers plus element counts (no StorageView, shapes, or dtype
-  dispatch). It surveys the families (fill/copy/convert, reductions,
-  elementwise arithmetic with batch/depth/block broadcast, decoding helpers
-  like penalize_previous_tokens, transpose, math/activations, and
-  gemm/gemm_batch_strided/quantized-GEMM support), notes what is NOT here
-  (softmax, norms, topk, quantize live as ops), and the
-  cross_device_primitives::copy. It explains the specialization-per-device-
-  with-explicit-instantiation pattern (the reason adding a Device to
-  DEVICE_DISPATCH is expensive), the CPU two-level split into parallel_for +
-  CPU_ISA_DISPATCH + kernels.cc, and CUDA's Thrust+cuBLAS implementation.
-  Crucially there is no primitives<Device::METAL>: METAL_DEVICE_CASE binds
-  D=CPU so generic dispatch runs CPU primitives on Metal-resident pointers,
-  while GPU compute enters via separate metal:: entry points.
-semantic_id: "Shw6wo-us22Swa1dwnEpPKM0o2vTzqGBSlX6G5SX4swHLHkGZ5MpHw2weg0_740KxC2k-9z5hY5upY-XhKz9pQ"
+topic_id: "v2:BNIP"
+topic_path: "ct2-internals/device-runtime"
+semantic_id: "AhJzyp4kLngUKs2SqmMoPLsU6Dj14AAD"
+related_ids:
+  - "MFJ81pYkIno2A422XighHA-Z6Qjn4AAN"
+  - "JhZSxtgk_GO8eu8yfWAoLBIVqtBD8AAL"
 ---
+# The primitives<Device> layer
 
 The "basic vector/matrix functions over raw arrays" level of the engine — below ops, above ISA kernels. CLAUDE.md names it; this documents it.
 
@@ -26,6 +15,7 @@ The "basic vector/matrix functions over raw arrays" level of the engine — belo
 - `include/ctranslate2/primitives.h` (the full interface — one struct)
 - `src/cpu/primitives.cc` (CPU specializations + instantiations)
 - `src/cuda/primitives.cu` (CUDA specializations + instantiations)
+- `src/mps/primitives.mm` (upstream `Device::MPS` specializations + instantiations)
 
 ---
 
@@ -52,7 +42,7 @@ Notably **not** here: softmax, layer/rms norm, topk, quantize/dequantize. Those 
 
 ### `cross_device_primitives`
 
-`primitives.h:235-239` — a second tiny struct, `cross_device_primitives<D1, D2>::copy`, the only cross-device operation. Implemented for CPU↔CUDA as `cudaMemcpyAsync` H2D/D2H on the current stream (`src/cuda/primitives.cu:744-754`); used by `StorageView::copy_from` for device moves and by `primitives<CUDA>::at` to read one element back (`primitives.cu:40-46`).
+`primitives.h:235-239` — a second tiny struct, `cross_device_primitives<D1, D2>::copy`, the only cross-device operation. Implemented for CPU↔CUDA as `cudaMemcpyAsync` H2D/D2H on the current stream (`src/cuda/primitives.cu:744-754`) and for CPU↔MPS (host `memcpy` after waiting for in-flight GPU use, `src/mps/primitives.mm:962-980`, instantiated at `:1032-1033`); used by `StorageView::copy_from` for device moves and by `primitives<CUDA>::at` to read one element back (`primitives.cu:40-46`).
 
 ## 2. The specialization-per-device pattern
 
@@ -60,8 +50,9 @@ There is no generic definition — each backend file provides `template<> templa
 
 - **CPU** (`src/cpu/primitives.cc`): definitions throughout; instantiation macros at the bottom — `DECLARE_IMPL` × `DECLARE_ALL_TYPES` (`primitives.cc:1160-1218`) for every dtype, and `DECLARE_IMPL_NO_FLOAT` for int8/int16/int32/fp16/bf16 overloads whose float version is hand-specialized (`primitives.cc:1220-1240`). `convert` pairings are instantiated individually (`primitives.cc:77-82`: fp32↔fp16↔bf16).
 - **CUDA** (`src/cuda/primitives.cu`): same shape — `DECLARE_ALL_TYPES(DECLARE_IMPL)` at `primitives.cu:830`, plus `DECLARE_FLOAT_IMPL` for float/fp16/bf16 activations and math (`primitives.cu:833-849`).
+- **MPS** (`src/mps/primitives.mm`): upstream's second Apple backend provides the **whole** interface for `Device::MPS` — fill/copy/reductions, elementwise, activations, `transpose_*`, `gemm` (incl. an int8→int32 overload) and `gemm_batch_strided` — with explicit instantiations at the bottom (`DECLARE_ALL_TYPES(MPS_DECLARE_IMPL)` at `src/mps/primitives.mm:1035`, `MPS_DECLARE_FLOAT_IMPL` for float/fp16/bf16 at `:1044-1060`), mostly over shared-memory pointers plus MPS/MSL kernels from `src/mps/kernels.mm`.
 
-This explicit-instantiation discipline is _why_ adding a new `Device` enum case to `DEVICE_DISPATCH` is expensive: every dispatch site would demand a `primitives<NewDevice>` instantiation (see the Metal bridge).
+This explicit-instantiation discipline is _why_ adding a new `Device` enum case to `DEVICE_DISPATCH` is expensive: every dispatch site would demand a `primitives<NewDevice>` instantiation. `Device::MPS` is the worked example of paying that cost (the file above, plus throwing op stubs in `src/mps/ops_stubs.mm`); the fork's Metal backend is the worked example of avoiding it (see the Metal bridge).
 
 ## 3. CPU: the two-level split (primitives → kernels)
 
@@ -86,7 +77,7 @@ Three layers in five lines: thread parallelism (`cpu::parallel_for`, see `parall
 
 ## 5. How ops call primitives
 
-An op's `compute<D, T>` body calls `primitives<D>::…` with the `D` bound by the dispatch macros — e.g. `Gemm` → `primitives<D>::gemm` (`src/ops/gemm.cc:172`), `BiasAdd` → `primitives<D>::add_batch_broadcast` (`src/ops/bias_add_cpu.cc:12`), `MatMul` → `primitives<D>::gemm_batch_strided` (`src/ops/matmul.cc:118`). `StorageView` itself uses them for `fill`/`convert`/`copy` (`storage_view.cc:100`, `399`, `422`). Rule of thumb when placing new code: **per-element/array math over raw pointers → primitives; anything needing shapes, masks, or op semantics → an op; a new CPU inner loop that should vectorize per-ISA → kernels.cc.**
+An op's `compute<D, T>` body calls `primitives<D>::…` with the `D` bound by the dispatch macros — e.g. `Gemm::compute` → `primitives<D>::gemm` (`src/ops/gemm.cc:246`), `BiasAdd` → `primitives<D>::add_batch_broadcast` (`src/ops/bias_add_cpu.cc:12`), `MatMul` → `primitives<D>::gemm_batch_strided` (`src/ops/matmul.cc:118`). `StorageView` itself uses them for `fill`/`convert`/`copy` (`storage_view.cc:103`, `437`, `479`). Rule of thumb when placing new code: **per-element/array math over raw pointers → primitives; anything needing shapes, masks, or op semantics → an op; a new CPU inner loop that should vectorize per-ISA → kernels.cc.**
 
 ### Relevance to the Metal backend
 

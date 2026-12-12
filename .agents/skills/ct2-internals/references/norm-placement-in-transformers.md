@@ -1,30 +1,20 @@
 ---
-title: "Norm placement in CTranslate2 transformers (pre / post / pre-post sandwich)"
-summary: >-
-  Where a LayerNorm/RMSNorm sits within a transformer block — pre-norm, post-
-  norm, or the pre-post sandwich (norm both before and after each sublayer,
-  T5Gemma-style) — as opposed to how the norm is computed. The mental model is
-  a three-layer flow: specs/ declares the placement, converters/ set it per
-  architecture, and src/layers/transformer.cc executes it, with
-  FeedForwardNetwork gated by a _pre_norm bool and the sandwich detected by
-  the presence of all four *_layer_norm objects (plus a parallel-
-  residual/shared-norm decoder variant). Python side, transformer_spec.py
-  carries pre_norm and pre_post_layer_norm defaults and the LayerNormSpec
-  rms_norm flag, and transformers.py sets pre_post_layer_norm=True at specific
-  lines. Placement is pure CPU-side orchestration deciding call order and is
-  orthogonal to Metal; only last-axis affine norms hit the GPU kernel, with
-  general-axis or no-affine norms falling to the CPU reference.
-semantic_id: "Sx6xwgyKmm3Qgf1tTmlrtaUopSuTzacnCpWyG4S89npuDkkHz6YtFg872pV-jeUwpGkkk974hYZ-qSzbRrR_Yw"
+topic_id: "v2:BGOL"
+topic_path: "ct2-internals/normalization-ops"
+semantic_id: "BxLjwoyEDOFYD_fvHWBrvb2i5CsDwAAB"
+related_ids:
+  - "BhKCyZ-lDGAdE9-vPWAp7bGi5L2DAAAL"
+  - "AwrjSI2HXmZYK1XitWht_DUw6DqjgAAC"
 ---
+# Norm placement in CTranslate2 transformers (pre / post / pre-post sandwich)
 
 CT2-architecture reference (not an Apple/Metal topic — but the norms work spans both,
 so it lives here next to `math-functions-and-numeric-parity.md`, which covers the
 kernel-side numerics). This file is about **where** a LayerNorm/RMSNorm sits in a
 transformer block, not how it's computed.
 
-**Line numbers below re-verified by grep on 2026-06-09** (the `transformer.cc` citations
-drifted ~5–10 lines after `ct2_nan_tripwire` instrumentation landed mid-day and were
-corrected; spec/converter lines were unaffected). Model-family attributions
+**Line numbers below verified 2026-12-11 against 9368204c** (`transformer.cc` and the
+converter both drift often; re-grep the symbol before acting). Model-family attributions
 are intentionally NOT asserted — grep `pre_post_layer_norm=` / `pre_norm=` in the
 converter to map a line to a family yourself; the subagent that first surfaced these
 guessed some names.
@@ -45,27 +35,34 @@ Where placement actually executes.
 
 ```cpp
 // transformer.cc
-:18   , _pre_norm(pre_norm)
-:28   if (_layer_norm && _pre_norm) { ... }   // norm BEFORE the sublayer (pre-norm)
-:59   if (_layer_norm && !_pre_norm) ...       // norm AFTER the sublayer (post-norm)
+:13   , _pre_norm(pre_norm)
+:23   if (_layer_norm && _pre_norm) { ... }   // norm BEFORE the sublayer (pre-norm)
+:39   const bool fuse_post_norm = _layer_norm && !_pre_norm && !_tensor_parallel;
+:53   if (_layer_norm && !_pre_norm && !fuse_post_norm) ...  // norm AFTER the sublayer (post-norm)
 ```
 
 **Pre-post "sandwich" (norm both before AND after each sublayer)** — supported, and
 detected at runtime by the presence of all four norm objects:
 
 ```cpp
-// layers/transformer.cc:97  "Check if using pre_post_layer_norm pattern (T5Gemma style)"
+// TransformerEncoderLayer::operator(), layers/transformer.cc:91  "Check if using pre_post_layer_norm pattern (T5Gemma style)"
 const bool pre_post_layer_norm = _input_layer_norm && _post_attention_layer_norm
                               && _pre_feedforward_layer_norm && _post_feedforward_layer_norm;
-:101  if (pre_post_layer_norm) { ... }         // the sandwich execution path
+:95   if (pre_post_layer_norm) { ... }         // the sandwich execution path
 ```
 
 The four `*_layer_norm` fields are built via `build_optional_layer<LayerNorm>` at
-`:79`–`:82` (encoder layer) and `:180`–`:185` (decoder layer) — they're optional,
+`:73`–`:76` (encoder layer) and `:174`–`:180` (decoder layer) — they're optional,
 so absence = the model doesn't use the sandwich. The decoder also has a
 **parallel-residual / shared-norm** variant in the same file, keyed on
-`_shared_layer_norm` (`:179`) / `_input_layer_norm`. (The FFN-local sandwich check
-recurs at `:247`.)
+`_shared_layer_norm` (`:173`) / `_input_layer_norm`. (The decoder layer's own sandwich
+check, keyed on just the two feed-forward norms, is at `:219`.)
+
+**Post-norm fusion:** with post-norm and no tensor parallelism, the attention and FFN
+output projections call `Dense::forward_with_post_layer_norm` (`layers/transformer.cc:39-43`,
+`attention.cc:1020-1024`). Placement is unchanged, but on `Device::MPS` the bias, residual
+add and LayerNorm become one fused kernel (`dense-layer-and-quantized-linear.md`). The
+sandwich path likewise uses `LayerNorm::add_norm` (fused add+norm) at `:120`/`:288`.
 
 ## 2. Python specs — `python/ctranslate2/specs/transformer_spec.py`
 
@@ -90,13 +87,13 @@ in the C++ layer above. Related: attention's own norm toggle is `has_norm` in
 ## 3. Converters — `python/ctranslate2/converters/transformers.py`
 
 Where each architecture _declares_ its placement. `pre_post_layer_norm=True` is set at
-lines **1627, 1931, 2177, 3839, 3863, 4101** (verified). Standard pre-norm models pass
+lines **2267, 2595, 2856, 4563, 4587, 4828** (verified 2026-12-11). Standard pre-norm models pass
 `pre_norm=True` and post-norm models (e.g. BERT-style) pass `pre_norm=False`. Grep
 `pre_norm=` / `pre_post_layer_norm=` to see which loader sets what.
 
 ---
 
-### Relevance to the CT2 Metal backend
+### Relevance to the Metal backend
 
 - **None of this is Metal's concern.** Placement is CPU orchestration that calls the norm
   op N times in some order; the op then routes to the GPU kernel (or CPU reference) via

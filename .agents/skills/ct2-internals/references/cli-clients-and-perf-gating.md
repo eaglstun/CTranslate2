@@ -1,22 +1,12 @@
 ---
-title: "CLI client (ct2-translator) & the perf-gating workflow"
-summary: >-
-  The sole CLI client cli/translator.cc (built as ct2-translator) and the
-  maintainer recipe for gating a performance change with it. It documents the
-  cxxopts flag surface (--task translate/score, --device where metal works
-  despite the help text, --compute_type with no Metal override so plain
-  --compute_type applies, batch/translation/scoring options) and the two
-  gating flags: --log_throughput prints tokens/sec on stderr and
-  --log_profiling requires an ENABLE_PROFILING build. It explains what the
-  throughput number times — translate_raw_text_file wall-clocks the whole
-  pipeline including IO, whitespace tokenization, and the consume_batches
-  prefetching driver that reads max_batch_size*16 ahead and drains in
-  submission order. The gating recipe stresses identical input/flags/model,
-  three-plus runs recording spread, and --out /dev/null; there is no
-  generation or Whisper CLI, so those changes need a Python driver or gtest
-  micro-benchmarks.
-semantic_id: "yxqa1wnrl22Vwa1tRv1tnIUuK3uTwoMnClf0G9b950xqj0kHd--MX4062l1N6o8aqC0o88_zrYZ-veyfxrQ9pQ"
+topic_id: "v2:BAHN"
+topic_path: "ct2-internals/cli-client"
+semantic_id: "gwLDlSHhV0kVo00JFv7tjJ8maPEzQAAC"
+related_ids:
+  - "JRJy142AR2s7o8UL1Gttqbc3-djlQAAC"
+  - "IBrO0wnBIiMeIwXJuaYtnJ-D4Xl3wAAF"
 ---
+# CLI client (ct2-translator) & the perf-gating workflow
 
 The one CLI client — `cli/translator.cc`, built as `ct2-translator`
 (`cli/CMakeLists.txt`: `OUTPUT_NAME ct2-translator`; `BUILD_CLI=ON` by default, needs
@@ -27,7 +17,7 @@ and the recipe.
 
 **Sources (all citations from real lines):**
 
-- `cli/translator.cc` (the whole client is 257 lines)
+- `cli/translator.cc` (the whole client is 263 lines)
 - `include/ctranslate2/translator.h` (`translate_raw_text_file`, `consume_stream`)
 - `src/translator.cc` (`translate_text_file` → space tokenization)
 - `include/ctranslate2/replica_pool.h` (`consume_batches`)
@@ -39,33 +29,34 @@ and the recipe.
 
 - **General**: `--task translate|score` (`cli/translator.cc:18`), `--seed`,
   `--log_throughput` (`:22`), `--log_profiling` (`:24`).
-- **Device**: `--device` (default `cpu`; help says "cpu, cuda, auto" at `:33` but
-  `str_to_device` also accepts `metal` — `src/devices.cc:27`), `--device_index`
+- **Device**: `--device` (default `cpu`; help says "cpu, cuda, mps (experimental), auto"
+  at `:33`, but `str_to_device` also accepts `metal` on a fork build — `src/devices.cc:39`;
+  `mps` is at `:45`), `--device_index`
   (comma list), `--inter_threads` (replicas, default 1), `--intra_threads`
   (`parallelism-and-thread-config.md`), `--cpu_core_offset`.
-- **Model**: `--model` (required, `:122-123`), `--compute_type` (default `default`,
-  full list at `:43`), plus `--cpu_compute_type`/`--cuda_compute_type` overrides —
-  note the override switch (`:133-142`) has only CPU and CUDA cases, so on Metal the
-  plain `--compute_type` is the one that applies.
-- **Data**: `--src`/`--tgt`/`--out` (stdin/stdout when unset, `:157-176`),
+- **Model**: `--model` (required, `:124-125`), `--compute_type` (default `default`,
+  full list at `:43`), plus `--cpu_compute_type`/`--cuda_compute_type`/`--mps_compute_type`
+  overrides (`:45-50`). The override switch (`:135-149`) has CPU, CUDA, and MPS cases but
+  no Metal case, so on Metal the plain `--compute_type` is the one that applies.
+- **Data**: `--src`/`--tgt`/`--out` (stdin/stdout when unset, `:163-182`),
   `--batch_size` (default 32), `--batch_type examples|tokens`, `--read_batch_size`
   (0 = auto), `--max_queued_batches` (pool backpressure), `--max_input_length` (1024).
-- **Translation**: the full `TranslationOptions` mirror (`:188-214`) — `--beam_size 2`,
+- **Translation**: the full `TranslationOptions` mirror (`:194-220`) — `--beam_size 2`,
   `--patience`, sampling trio, `--n_best`, `--with_score`, length/coverage/repetition
   penalties, `--no_repeat_ngram_size`, `--disable_unk`, `--suppress_sequences`
-  (comma-separated sequences, escaped-space-separated tokens, split at `:210-214`),
+  (comma-separated sequences, escaped-space-separated tokens, split at `:216-220`),
   `--end_token`, `--prefix_bias_beta`, `--max/min_decoding_length`,
   `--replace_unknowns`, `--use_vmap`. Semantics/enforcement: the option table in
   `translator-and-seq2seq.md`.
-- **Scoring**: `task=score` requires both `--src` and `--tgt` (`:224-226`), takes only
-  `--max_input_length` (`:228-229`), and `--with_tokens_score` appends per-token
+- **Scoring**: `task=score` requires both `--src` and `--tgt` (`:230-232`), takes only
+  `--max_input_length` (`:234-235`), and `--with_tokens_score` appends per-token
   log-probs; output lines are `normalized_score ||| tokens [||| t1 t2 …]`
   (`include/ctranslate2/translator.h:270-282`).
 
 The two gating flags: `--log_profiling` → `init_profiling(device, num_replicas)` /
-`dump_profiling(std::cerr)` (`:178-180`, `:242-243`; **throws at startup on a
+`dump_profiling(std::cerr)` (`:184-186`, `:248-249`; **throws at startup on a
 non-`ENABLE_PROFILING` build**), and `--log_throughput` → prints
-`stats.num_tokens / seconds` to stderr (`:252-253`). The numerator is task-dependent:
+`stats.num_tokens / seconds` to stderr (`:258-259`). The numerator is task-dependent:
 generated best-hypothesis tokens for translate
 (`include/ctranslate2/translator.h:182`), scored target tokens for score (`:274`).
 
@@ -79,9 +70,9 @@ which wall-clocks the whole pipeline (`t1`/`t2` around `consume_stream`,
 
 - `consume_stream` (`translator.h:314-344`) builds a `TextLineReader` per input
   (`ParallelBatchReader` zipping source+target when `--tgt` is set, `:325-331`).
-- `consume_batches` (`include/ctranslate2/replica_pool.h:192`) is the prefetching
+- `consume_batches` (`include/ctranslate2/replica_pool.h:204`) is the prefetching
   driver: read `read_batch_size` examples (auto default = `max_batch_size * 16`,
-  `:211`), `post_examples` onto the pool (length-sorting and splitting into
+  `:223`), `post_examples` onto the pool (length-sorting and splitting into
   `--batch_size` units happen there — `batching-and-length-sorting.md`), park the
   futures in a queue, and drain **in submission order** — non-blocking
   (`wait_for(0s)`) while reading, blocking at EOF (`pop_results`) — so output order
@@ -115,8 +106,11 @@ decoder-only or Whisper change means a small Python driver over the wheel (e.g.
 
 ### Relevance to the Metal backend
 
-- `--device metal` works despite the help text (`str_to_device`, `src/devices.cc:27`);
-  there is no `--metal_compute_type` override — use `--compute_type` directly.
+- `--device metal` works on a fork build despite the help text (`str_to_device`,
+  `src/devices.cc:39`); there is no `--metal_compute_type` override — use
+  `--compute_type` directly. Don't confuse it with `--device mps`/`--mps_compute_type`,
+  which select upstream's separate `Device::MPS` backend (real device dispatch,
+  `src/mps/`). Gate Metal-vs-MPS comparisons with identical flags apart from the device.
 - The file loop's read-ahead (`max_batch_size * 16`) keeps the pool saturated, so a
   Metal prefill-regime measurement reflects steady-state GPU throughput, not
   one-batch latency; small inputs measure warmup (pipeline caches, MPS object cache).

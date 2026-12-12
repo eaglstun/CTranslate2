@@ -1,21 +1,12 @@
 ---
-title: "Generator & language models (decoder-only generate/score/forward surface)"
-summary: >-
-  Maps the decoder-only language-model runtime: the
-  LanguageModel/SequenceGeneratorReplica/DecoderReplica class tree (adding
-  vocabulary and a shared DecoderStateCache), the async-only Generator pool
-  surface (generate_batch_async, score_batch_async, forward_batch_async with
-  batch_id restoration), and the absence of a C++ generate_tokens versus the
-  Python streaming path. It details DecoderReplica::run_generation's prompt
-  handling: options mapping, static-prompt forward-once-then-copy_state
-  (memoized in DecoderStateCache when cache_static_prompt), per-example
-  common-prefix prefill in one batch forward, then decode(). Scoring is a non-
-  iterative teacher-forced forward plus LogSoftMax and Gather with no decode
-  loop. For Metal it notes run_generation straddles the prefill regime (GEMM-
-  heavy, Metal wins ~2.6x) and the tiny-op decode regime, with KV cache
-  staying device-resident; qwen_driver.py is the canonical consumer.
-semantic_id: "Txy64wnqs22TwWlNQuNLnac4p-qSw7sBClViOVa8RnZqT9smza-JXq84fg01729bBm00-s_7zY5evwyTR7h95Q"
+topic_id: "v2:BMMF"
+topic_path: "ct2-internals/decoding-loop"
+semantic_id: "JQ_KcQHpLSAUYA2NoeItrL_g7vj3AAAE"
+related_ids:
+  - "IU_i8ImJB2JUYw0Iouc53Dy66nH3AAAC"
+  - "IBrO0wnBIiMeIwXJuaYtnJ-D4Xl3wAAF"
 ---
+# Generator & language models (decoder-only generate/score/forward surface)
 
 CT2-architecture reference: how a decoder-only LM runs — the `Generator` pool surface,
 the `SequenceGeneratorReplica`/`DecoderReplica` class tree, prompt prefill (static
@@ -25,7 +16,7 @@ counterpart is `translator-and-seq2seq.md`.
 
 Source: `src/models/language_model.cc`, `src/generator.cc`, `src/scoring.cc`,
 `include/ctranslate2/models/language_model.h`, `include/ctranslate2/generator.h`,
-`include/ctranslate2/generation.h`. Line numbers verified by read on 2026-06-11 —
+`include/ctranslate2/generation.h`. Line numbers verified 2026-12-11 against 9368204c —
 re-grep symbols before acting.
 
 ## Class tree (`language_model.h`)
@@ -34,14 +25,15 @@ re-grep symbols before acting.
   vocabulary (loaded from config `unk/bos/eos_token`, `:21-36`) and a shared
   `layers::DecoderStateCache` (`:9`) used by static-prompt caching.
 - `SequenceGeneratorReplica : ModelReplica` (`language_model.h:33`) — the abstract
-  runnable surface. Public `score`/`generate`/`forward` (`language_model.cc:39-102`)
-  do device setup and delegate to the virtuals `run_scoring`/`skip_scoring`/
+  runnable surface. Public `score`/`generate`/`forward` (`language_model.cc:39-107`)
+  do device setup (and, for `generate` with `return_logits_vocab`, a final stream sync —
+  see below) and delegate to the virtuals `run_scoring`/`skip_scoring`/
   `run_generation`/`forward(ids, lengths)` (`language_model.h:62-79`).
 - `DecoderReplica : SequenceGeneratorReplica` (`language_model.h:87`) — the concrete
-  implementation owning a `layers::Decoder` (`language_model.cc:105-110`). Created by
+  implementation owning a `layers::Decoder` (`language_model.cc:110-115`). Created by
   `TransformerDecoderModel::as_sequence_generator` (`src/models/transformer.cc:111-119`).
 - `SequenceEncoderReplica`/`EncoderReplica` (`language_model.h:114`/`:146`;
-  `language_model.cc:302-403`) — the BERT-style encoder surface (last_hidden_state +
+  `language_model.cc:307-408`) — the BERT-style encoder surface (last_hidden_state +
   optional pooler), sharing `LanguageModel` but not the generation machinery.
 
 Note: `DecoderReplica` is **not** shared with seq2seq — the encoder-decoder path has
@@ -61,8 +53,8 @@ async-only:
   order after batch reordering.
 - `score_batch_async` (`:26`) → `replica.score`.
 - `forward_batch_async` (`:43`, 3 overloads) — single full forward returning raw logits
-  or log-probs (`SequenceGeneratorReplica::forward`, `language_model.cc:81-102`:
-  optional in-place `LogSoftMax`, then `synchronize_stream` before returning).
+  or log-probs (`SequenceGeneratorReplica::forward`, `language_model.cc:86-107`:
+  optional in-place `LogSoftMax`, then `synchronize_stream` before returning, `:105`).
 
 There is no C++ `generate_tokens`: the Python streaming generator is
 `generator_generate_tokens` (`python/ctranslate2/extensions.py:270`), built on
@@ -71,38 +63,56 @@ There is no C++ `generate_tokens`: the Python streaming generator is
 loop; returning `true` force-finishes; greedy-only in practice since beam hypotheses
 aren't stable per step).
 
-## Prompt handling in `DecoderReplica::run_generation` (`language_model.cc:149`)
+## Returned logits and the async-device-queue hazard
+
+With `return_logits_vocab`, each step's logits are sliced into per-hypothesis
+`StorageView`s that **stay on the model device** (`build_logits`, `decoding.cc:160-174` —
+one `ops::Slide` per row). On an asynchronous device queue (CUDA stream, MPS command
+queue) those slice copies are only _enqueued_ when `decode()` returns. The result then
+crosses threads: the worker fulfills the promise and the caller (e.g. Python
+`to_device(Device.cpu)` / `numpy` on the returned logits) reads the buffer from another
+thread — which can observe the destination **before the copy lands**. The symptom was
+all-zero logits steps (#2190: 82/100 requests on MPS). The fix is a
+`synchronize_stream(model()->device())` after `run_generation`, while the scoped device
+setter is still live, only when `options.return_logits_vocab` is set
+(`SequenceGeneratorReplica::generate`, `language_model.cc:63-67`, #2188). The Translator
+got the same fix in #2210 (`translator-and-seq2seq.md`); Whisper's `generate` still
+lacks it (`whisper-model-internals.md`). Requests without `return_logits_vocab` pay
+nothing. General rule: any API that hands device-resident tensors to the caller must
+finish the producing queue first — `forward` (`:105`) and the encoder replicas already do.
+
+## Prompt handling in `DecoderReplica::run_generation` (`language_model.cc:155`)
 
 Order of operations before the decode loop:
 
-1. **Options mapping** (`:155-182`) — `GenerationOptions` fields copy 1:1 onto
+1. **Options mapping** (`:160-187`) — `GenerationOptions` fields copy 1:1 onto
    `DecodingOptions` (beam/penalties/sampling/num_hypotheses/...);
    `suppress_sequences` → `disable_sequences`, `disable_unk` → `disable_ids`,
-   `end_token` resolved via `ResolveEndToken` (`:240`).
-2. **Static prompt** (`:187-215`) — a _shared_ system prompt: forwarded once through
-   the decoder (`(*_decoder)(0, static_prompt, static_state)`, `:207`), then the
-   resulting KV state is copied to every example by `copy_state` (`:135-147` — plain
+   `end_token` resolved via `ResolveEndToken` (`:245`).
+2. **Static prompt** (`:192-220`) — a _shared_ system prompt: forwarded once through
+   the decoder (`(*_decoder)(0, static_prompt, static_state)`, `:212`), then the
+   resulting KV state is copied to every example by `copy_state` (`:140-152` — plain
    copy for batch 1, `ops::Tile` on axis 0 otherwise). With `cache_static_prompt`
    (default true) the state is memoized in the model's `DecoderStateCache` keyed by the
-   token ids (`:193-211`), so later batches skip the forward entirely.
-   `start_step += static_prompt.size()` (`:214`).
-3. **Per-example prompt prefill** (`:217-238`) — only when
+   token ids (`:198-216`), so later batches skip the forward entirely.
+   `start_step += static_prompt.size()` (`:219`).
+3. **Per-example prompt prefill** (`:222-243`) — only when
    `include_prompt_in_result == false`: the _common_ prefix length
    (`min_prompt_length - 1`) across the batch is prefilled in **one batch forward**
-   (`(*_decoder)(start_step, prompt, state)`, `:233`); the leftover per-example tokens
+   (`(*_decoder)(decoding_options.start_step, prompt, state)`, `:238`); the leftover per-example tokens
    stay in `start_ids` and are forced inside `decode()` as the hard prefix
    (`split_start_tokens` — see `decoding-loop-and-beam-search.md`). Note the prefill
    entry is just the decoder functor with a 2-D ids tensor — `forward_prompt` is a
    Whisper-specific wrapper name, not a generic API.
-4. `decode(*_decoder, state, start_ids, end_ids, decoding_options)` (`:241`), then
-   result post-processing: EOS strip (`:253-258`), re-prepending the start token when
-   prompts are included and not BOS (`:261-266`).
+4. `decode(*_decoder, state, start_ids, end_ids, decoding_options)` (`:246`), then
+   result post-processing: EOS strip (`:258-263`), re-prepending the start token when
+   prompts are included and not BOS (`:266-271`).
 
 ## Scoring (`score` → `run_scoring` → `score_sequences`)
 
 `score` (`language_model.cc:39`) uses `get_batch_results_helper` with
-`skip_scoring` = sequences shorter than 2 tokens (`:129-133`). `run_scoring` (`:113`)
-builds a **non-iterative** decoder state (`initial_state(false)`, `:120`) and calls the
+`skip_scoring` = sequences shorter than 2 tokens (`:134-138`). `run_scoring` (`:119`)
+builds a **non-iterative** decoder state (`initial_state(false)`, `:125`) and calls the
 shared `score_sequences` (`scoring.cc:6`):
 
 - inputs = `seq[:-1]`, targets = `seq[1:]` (`scoring.cc:26-27`) — one teacher-forced
@@ -125,7 +135,7 @@ include_prompt_in_result=False)` — the exact surface the int8-Metal validation
 ### Relevance to the Metal backend
 
 - `run_generation` straddles both perf regimes: the static-prompt forward and the
-  per-example prefill (`:207`, `:233`) are **prefill** (one big GEMM-heavy forward,
+  per-example prefill (`:212`, `:238`) are **prefill** (one big GEMM-heavy forward,
   where Metal wins ~2.6× on Qwen batch-8 fp16), while `decode()` is the **tiny-op
   decode regime** bounded by the per-op API floor.
 - `copy_state`'s `ops::Tile` and the prefill forwards keep the KV cache device-resident
