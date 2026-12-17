@@ -273,12 +273,40 @@ namespace ctranslate2 {
     // [batch_heads, seq_q, depth], k/v [batch_heads, seq_k, depth], all contiguous.
     // depth must be flash_attention_depth(); float32 and float16 (fp32 accumulation).
     dim_t flash_attention_depth();
+
+    // True when the Metal 4 (MSL 4.0) MPP kernel library built and exposes its kernels.
+    // That library falls back SILENTLY to the classic kernels when it does not compile,
+    // so tests assert this on macOS 26+ (a source error there once disabled every MPP
+    // kernel, int8 GEMM included, without failing a single parity test).
+    bool mpp_kernels_available();
+
+    // Element strides for flash_attention_strided (see CT2FlashAttnArgs in kernels_msl.h):
+    // row r of batch b, head h starts at base + b * *_b + h * *_h + r * *_row; the depth
+    // elements of a row are contiguous. Q/K/V strides must be multiples of 4.
+    struct FlashAttentionStrides {
+      dim_t heads;
+      dim_t q_b, q_h, q_row;
+      dim_t kv_b, kv_h, kv_row;
+      dim_t o_b, o_h, o_row;
+      static FlashAttentionStrides contiguous(dim_t seq_q, dim_t seq_k, dim_t depth) {
+        return {1, seq_q * depth, 0, depth, seq_k * depth, 0, depth, seq_q * depth, 0, depth};
+      }
+    };
     void flash_attention(const float* q, const float* k, const float* v, float* out,
                          dim_t batch_heads, dim_t seq_q, dim_t seq_k, dim_t depth,
                          float scale);
     void flash_attention(const float16_t* q, const float16_t* k, const float16_t* v,
                          float16_t* out, dim_t batch_heads, dim_t seq_q, dim_t seq_k,
                          dim_t depth, float scale);
+    // Same kernel over strided Q/K/V/out, e.g. Q/K/V read in place from a fused QKV
+    // projection [batch, seq, 3 * heads * depth] and out written as [batch, seq,
+    // heads * depth].
+    void flash_attention_strided(const float* q, const float* k, const float* v, float* out,
+                                 dim_t batch_heads, dim_t seq_q, dim_t seq_k, dim_t depth,
+                                 float scale, const FlashAttentionStrides& strides);
+    void flash_attention_strided(const float16_t* q, const float16_t* k, const float16_t* v,
+                                 float16_t* out, dim_t batch_heads, dim_t seq_q, dim_t seq_k,
+                                 dim_t depth, float scale, const FlashAttentionStrides& strides);
 
     // Conv1D im2col for groups == 1 (GPU port of Conv1D::im2col_transposed):
     // col is [batch, output_length, in_channels * kernel_size].

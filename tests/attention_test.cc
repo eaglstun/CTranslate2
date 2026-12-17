@@ -572,6 +572,16 @@ TEST(MetalFusedSdpaTest, SoftcapAndWindowMatchReference) {
   }
 }
 
+// The MSL 4.0 (MPP) library must build wherever the OS supports it: when it fails to
+// compile, every MPP kernel silently falls back to its classic twin and all parity tests
+// still pass, so only this test notices.
+TEST(MetalMppTest, KernelLibraryBuildsOnMacOS26) {
+  if (__builtin_available(macOS 26.0, *))
+    EXPECT_TRUE(metal::mpp_kernels_available());
+  else
+    GTEST_SKIP() << "MPP needs macOS 26";
+}
+
 // Many-query fused attention vs a double-precision reference. Ragged sizes on both axes
 // exercise the partial query tile and the masked key tail; the input spread makes rows'
 // running max move between key tiles, so the conditional rescale really runs.
@@ -664,6 +674,124 @@ TEST(MetalFlashAttentionTest, DotProductAttentionMatchesCpu) {
                                   nullptr, nullptr, 0, 0, 0, out, nullptr, false, 0.125f);
     expect_storage_eq(out.to_float32().to(Device::CPU), expected,
                       dtype == DataType::FLOAT16 ? 1e-2f : 1e-4f);
+  }
+}
+
+// Strided form: Q/K/V read in place from a fused [B, S, 3*H*D] projection and the
+// output written as [B, S, H*D], against the contiguous kernel on explicitly split heads.
+TEST(MetalFlashAttentionTest, StridedFusedQkvMatchesContiguous) {
+  const dim_t D = metal::flash_attention_depth();
+  uint32_t state = 21;
+  auto next = [&state]() {
+    state = state * 1664525u + 1013904223u;
+    return static_cast<float>(state >> 8) / static_cast<float>(1u << 23) - 1.f;
+  };
+  for (const dim_t B : {1, 2})
+  for (const dim_t H : {1, 3})
+  for (const dim_t S : {9, 70, 130})
+  for (const DataType dtype : {DataType::FLOAT32, DataType::FLOAT16}) {
+    SCOPED_TRACE(::testing::Message() << "B=" << B << " H=" << H << " S=" << S
+                 << " fp16=" << (dtype == DataType::FLOAT16));
+    const dim_t HD = H * D;
+    std::vector<float> fused(B * S * 3 * HD);
+    for (auto& x : fused) x = next() * 2.f;
+    // Reference: split heads on the host into contiguous [B*H, S, D] q/k/v.
+    std::vector<float> q(B * H * S * D), k(q.size()), v(q.size());
+    for (dim_t b = 0; b < B; ++b)
+      for (dim_t s2 = 0; s2 < S; ++s2)
+        for (dim_t h = 0; h < H; ++h)
+          for (dim_t d = 0; d < D; ++d) {
+            const dim_t src = (b * S + s2) * 3 * HD + h * D + d;
+            const dim_t dst = ((b * H + h) * S + s2) * D + d;
+            q[dst] = fused[src];
+            k[dst] = fused[src + HD];
+            v[dst] = fused[src + 2 * HD];
+          }
+    const auto on_metal = [&](const std::vector<float>& x, Shape shape) {
+      return StorageView(std::move(shape), x).to(dtype).to(Device::METAL);
+    };
+    const StorageView fm = on_metal(fused, {B, S, 3 * HD});
+    const StorageView qm = on_metal(q, {B * H, S, D}), km = on_metal(k, {B * H, S, D}),
+                      vm = on_metal(v, {B * H, S, D});
+    StorageView ref({B * H, S, D}, dtype, Device::METAL), out({B, S, HD}, dtype, Device::METAL);
+    const metal::FlashAttentionStrides st{H, S * 3 * HD, D, 3 * HD, S * 3 * HD, D, 3 * HD,
+                                          S * HD, D, HD};
+    if (dtype == DataType::FLOAT32) {
+      metal::flash_attention(qm.data<float>(), km.data<float>(), vm.data<float>(),
+                             ref.data<float>(), B * H, S, S, D, 0.125f);
+      const float* base = fm.data<float>();
+      metal::flash_attention_strided(base, base + HD, base + 2 * HD, out.data<float>(),
+                                     B * H, S, S, D, 0.125f, st);
+    } else {
+      metal::flash_attention(qm.data<float16_t>(), km.data<float16_t>(), vm.data<float16_t>(),
+                             ref.data<float16_t>(), B * H, S, S, D, 0.125f);
+      const float16_t* base = fm.data<float16_t>();
+      metal::flash_attention_strided(base, base + HD, base + 2 * HD,
+                                     out.data<float16_t>(), B * H, S, S, D, 0.125f, st);
+    }
+    // Same kernel and summation order: the in-place result must be bit-identical once
+    // the reference is rearranged from [B*H, S, D] to [B, S, H*D].
+    const std::vector<float> r = ref.to_float32().to(Device::CPU).to_vector<float>();
+    const std::vector<float> o = out.to_float32().to(Device::CPU).to_vector<float>();
+    for (dim_t b = 0; b < B; ++b)
+      for (dim_t h = 0; h < H; ++h)
+        for (dim_t s2 = 0; s2 < S; ++s2)
+          for (dim_t d = 0; d < D; ++d)
+            ASSERT_EQ(o[(b * S + s2) * HD + h * D + d], r[((b * H + h) * S + s2) * D + d])
+              << "b=" << b << " h=" << h << " s=" << s2 << " d=" << d;
+  }
+}
+
+// Encoder self-attention layer with d_head 64 takes the in-place path on Metal; it must
+// match the CPU layer.
+TEST(MetalFlashAttentionTest, SelfAttentionLayerMatchesCpu) {
+  constexpr dim_t HEADS = 2, DH = 64, DM = HEADS * DH, SEQ = 40;
+  uint32_t state = 9;
+  auto fill = [&state](dim_t n, float amp) {
+    std::vector<float> x(n);
+    for (auto& e : x) {
+      state = state * 1664525u + 1013904223u;
+      e = amp * (static_cast<float>(state >> 8) / static_cast<float>(1u << 23) - 1.f);
+    }
+    return x;
+  };
+  class LayerModel : public models::Model {
+  public:
+    LayerModel(Device device, ComputeType ct, const std::vector<float>& w0,
+               const std::vector<float>& b0, const std::vector<float>& w1,
+               const std::vector<float>& b1) {
+      // A mock model does not convert registered weights; store them in the compute type.
+      const DataType dt = ct == ComputeType::FLOAT16 ? DataType::FLOAT16 : DataType::FLOAT32;
+      register_variable("attn/linear_0/weight", StorageView({3 * DM, DM}, w0).to(dt));
+      register_variable("attn/linear_0/bias", StorageView({3 * DM}, b0).to(dt));
+      register_variable("attn/linear_1/weight", StorageView({DM, DM}, w1).to(dt));
+      register_variable("attn/linear_1/bias", StorageView({DM}, b1).to(dt));
+      set_compute_type(ct, device, 0, false);
+      set_device(device);
+    }
+  protected:
+    std::unique_ptr<Model> clone() const override { return nullptr; }
+  };
+  const auto w0 = fill(3 * DM * DM, 0.1f), b0 = fill(3 * DM, 0.1f);
+  const auto w1 = fill(DM * DM, 0.1f), b1 = fill(DM, 0.1f);
+  const StorageView input({2, SEQ, DM}, fill(2 * SEQ * DM, 1.f));
+
+  LayerModel cpu_model(Device::CPU, ComputeType::FLOAT32, w0, b0, w1, b1);
+  layers::MultiHeadAttention cpu_attn(cpu_model, "attn", HEADS, /*self_attention=*/true);
+  StorageView expected;
+  cpu_attn(input, input, nullptr, expected);
+
+  for (const auto ct : {ComputeType::FLOAT32, ComputeType::FLOAT16}) {
+    const DataType dtype = ct == ComputeType::FLOAT16 ? DataType::FLOAT16 : DataType::FLOAT32;
+    SCOPED_TRACE(dtype == DataType::FLOAT16 ? "fp16" : "fp32");
+    LayerModel model(Device::METAL, ct, w0, b0, w1, b1);
+    layers::MultiHeadAttention attn(model, "attn", HEADS, /*self_attention=*/true);
+    const StorageView x = input.to(dtype).to(Device::METAL);
+    StorageView out(dtype, Device::METAL);
+    attn(x, x, nullptr, out);
+    ASSERT_EQ(out.shape(), expected.shape());
+    expect_storage_eq(out.to_float32().to(Device::CPU), expected,
+                      dtype == DataType::FLOAT16 ? 2e-2f : 1e-4f);
   }
 }
 

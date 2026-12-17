@@ -567,6 +567,11 @@ buffer** that is committed without waiting.
 - `CT2_NO_METAL_CONV1D=1` restores the CPU-reference Conv1D (fp16 upcast to fp32
   behind a flush); the default since 2026-12-16 is im2col + MPS GEMM on the GPU for
   `groups == 1`. `BiasAdd` on Metal now handles any axis on the GPU.
+- `CT2_NO_METAL_FLASH_MPP=1` forces the simdgroup flash attention kernel instead of the
+  Metal 4 MPP one (macOS 26+; the MPP kernel is the default when its library builds).
+- `CT2_NO_METAL_QKV_INPLACE=1` restores split_heads / Split / combine_heads around
+  encoder self-attention (default since 2026-12-17: Q/K/V read in place from the
+  fused projection).
 - `CT2_NO_METAL_FLASH_ATTN=1` disables the many-query fused attention
   (`metal::flash_attention`, unmasked attention with > 8 queries per head and depth
   64, e.g. the Whisper encoder; since 2026-12-16).

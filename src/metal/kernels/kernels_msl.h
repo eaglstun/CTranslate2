@@ -1998,10 +1998,20 @@ constant constexpr uint CT2_FA_BC = 32;
 constant constexpr uint CT2_FA_NSG = 8;   // CT2_FA_BR / 8 rows per SIMD-group
 constant constexpr uint CT2_FA_NT = CT2_FA_NSG * 32;
 
+// Strides are in elements. Batch-head index bh splits into b = bh / heads, h = bh % heads,
+// and row r of (b, h) starts at base + b * b_stride + h * h_stride + r * row_stride; the
+// D head elements of a row are contiguous. A contiguous [batch*heads, seq, D] tensor is
+// heads = 1, b_stride = seq * D, h_stride = 0, row_stride = D. Q/K/V read straight out of
+// a fused [batch, seq, 3 * heads * D] projection use row_stride = 3 * heads * D and
+// h_stride = D (K and V at base offsets heads * D and 2 * heads * D).
 struct CT2FlashAttnArgs {
   uint seq_q;
   uint seq_k;
   float scale;
+  uint heads;
+  ulong q_b, q_h, q_row;
+  ulong kv_b, kv_h, kv_row;
+  ulong o_b, o_h, o_row;
 };
 
 template <typename T>
@@ -2012,17 +2022,18 @@ inline void ct2_flash_attn_impl(device const T* q, device const T* k, device con
                         threadgroup float* Ss, threadgroup float* Dg) {
   const uint bh = tg.y;
   const uint q0 = tg.x * CT2_FA_BR;
-  device const T* qb = q + (ulong)bh * a.seq_q * CT2_FA_D;
-  device const T* kb = k + (ulong)bh * a.seq_k * CT2_FA_D;
-  device const T* vb = v + (ulong)bh * a.seq_k * CT2_FA_D;
-  device T* ob = o + (ulong)bh * a.seq_q * CT2_FA_D;
+  const ulong b_idx = bh / a.heads, h_idx = bh % a.heads;
+  device const T* qb = q + b_idx * a.q_b + h_idx * a.q_h;
+  device const T* kb = k + b_idx * a.kv_b + h_idx * a.kv_h;
+  device const T* vb = v + b_idx * a.kv_b + h_idx * a.kv_h;
+  device T* ob = o + b_idx * a.o_b + h_idx * a.o_h;
 
   // Stage the scaled Q tile (rows past seq_q are zero) and keep it in registers.
   for (uint i = tid * 4; i < CT2_FA_BR * CT2_FA_D; i += CT2_FA_NT * 4) {
     const uint r = q0 + i / CT2_FA_D;
     float4 x = 0.0f;
     if (r < a.seq_q)
-      x = float4(*reinterpret_cast<device const vec<T, 4>*>(qb + (ulong)r * CT2_FA_D + i % CT2_FA_D)) * a.scale;
+      x = float4(*reinterpret_cast<device const vec<T, 4>*>(qb + (ulong)r * a.q_row + i % CT2_FA_D)) * a.scale;
     *reinterpret_cast<threadgroup float4*>(Ks + i) = x;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2047,7 +2058,7 @@ inline void ct2_flash_attn_impl(device const T* q, device const T* k, device con
       const uint r = k0 + i / CT2_FA_D;
       float4 kx = 0.0f, vx = 0.0f;
       if (r < a.seq_k) {
-        const ulong at = (ulong)r * CT2_FA_D + i % CT2_FA_D;
+        const ulong at = (ulong)r * a.kv_row + i % CT2_FA_D;
         kx = float4(*reinterpret_cast<device const vec<T, 4>*>(kb + at));
         vx = float4(*reinterpret_cast<device const vec<T, 4>*>(vb + at));
       }
@@ -2139,7 +2150,7 @@ inline void ct2_flash_attn_impl(device const T* q, device const T* k, device con
   for (uint i = lane; i < 8 * CT2_FA_D; i += 32) {
     const uint r = q0 + sg * 8 + i / CT2_FA_D;
     if (r < a.seq_q)
-      ob[(ulong)r * CT2_FA_D + i % CT2_FA_D] = T(Os[i]);
+      ob[(ulong)r * a.o_row + i % CT2_FA_D] = T(Os[i]);
   }
 }
 

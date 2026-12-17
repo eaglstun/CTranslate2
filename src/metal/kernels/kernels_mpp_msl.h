@@ -84,6 +84,147 @@ kernel void ct2_mpp_gemm_s8_nt(device const char* a [[buffer(0)]],
     op.run(sa, sb, sc);
   }
 }
+
+// ---- Many-query fused attention on Metal 4 tensor ops (FlashAttention-2 forward) ----
+// MPP port of ct2_flash_attn_* (kernels_msl.h), contributed by a Fable-model tuning pass
+// in the standalone harness (~/Documents/dev/ct2-ane-rig/attn_bench/fa_v7.metal,
+// 2026-12-17): 28.8 ms per 32 large-v3 encoder layers vs 38.1 for the simdgroup_float8x8
+// kernel and 30.1 for MPSGraph's fused SDPA, fp16 output bit-identical to MPSGraph.
+// matmul2d takes half operands with a float accumulator (simdgroup_matrix cannot), so
+// operands are read straight from device memory: no threadgroup memory, no barriers.
+// Each SIMD-group owns CT2_MPP_FA_R = 8 query rows: S = Q K^T (half x half -> float
+// cooperative tensor, Q held as a cooperative left input), online softmax in registers
+// with MPP reduce_rows (no dependence on the lane<->element layout), O += P V with P as a
+// cooperative left input (float x half -> float). Rescale skipped when no row max moved.
+// Host grid: ((seq_q + 7) / 8, batch*heads) threadgroups x 32 threads.
+// Strides follow CT2FlashAttnArgs in kernels_msl.h (elements; rows contiguous over D).
+constant constexpr int CT2_MPP_FA_D = 64;
+constant constexpr int CT2_MPP_FA_R = 8;
+constant constexpr int CT2_MPP_FA_BC = 32;
+
+struct CT2MppFlashAttnArgs {
+  uint seq_q;
+  uint seq_k;
+  float scale;
+  uint heads;
+  ulong q_b, q_h, q_row;
+  ulong kv_b, kv_h, kv_row;
+  ulong o_b, o_h, o_row;
+};
+
+template <typename T>
+inline void ct2_mpp_flash_attn_impl(device T* q, device T* k, device T* v, device T* o,
+                                    constant CT2MppFlashAttnArgs& a, uint2 tg, uint sg) {
+  using ext2 = dextents<int, 2>;
+  constexpr int D = CT2_MPP_FA_D, R = CT2_MPP_FA_R, BC = CT2_MPP_FA_BC;
+  const ulong bh = tg.y;
+  const int q0 = int(tg.x) * R + int(sg) * R;
+  const int sq = int(a.seq_q), sk = int(a.seq_k);
+  if (q0 >= sq) return;  // uniform per SIMD-group
+  const ulong b_idx = bh / a.heads, h_idx = bh % a.heads;
+  device T* qb = q + b_idx * a.q_b + h_idx * a.q_h;
+  device T* kb = k + b_idx * a.kv_b + h_idx * a.kv_h;
+  device T* vb = v + b_idx * a.kv_b + h_idx * a.kv_h;
+  device T* ob = o + b_idx * a.o_b + h_idx * a.o_h;
+  // Extents are listed fastest-first: (D, rows); strides likewise (1, row stride).
+  auto qT = tensor<device T, ext2, tensor_inline>(qb, ext2(D, sq), array<int, 2>{1, int(a.q_row)});
+  auto kT = tensor<device T, ext2, tensor_inline>(kb, ext2(D, sk), array<int, 2>{1, int(a.kv_row)});
+  auto vT = tensor<device T, ext2, tensor_inline>(vb, ext2(D, sk), array<int, 2>{1, int(a.kv_row)});
+
+  constexpr auto qk_desc = matmul2d_descriptor(R, BC, D, false, true, false);
+  constexpr auto pv_desc = matmul2d_descriptor(R, D, BC, false, false, false,
+                                               matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<qk_desc, execution_simdgroup> qk_op;
+  matmul2d<pv_desc, execution_simdgroup> pv_op;
+
+  using p_t = decltype(pv_op.get_left_input_cooperative_tensor<float, T, float>());
+  auto oC = pv_op.get_destination_cooperative_tensor<p_t, decltype(vT), float>();
+  #pragma unroll
+  for (uint16_t i = 0; i < oC.get_capacity(); ++i)
+    if (oC.is_valid_element(i)) oC[i] = 0.0f;
+
+  auto mR = qk_op.get_row_reduction_destination_cooperative_tensor<decltype(qT), decltype(kT), float>();
+  auto lR = mR, tR = mR, aR = mR;
+  #pragma unroll
+  for (uint16_t j = 0; j < mR.get_capacity(); ++j)
+    if (mR.is_valid_element(j)) { mR[j] = -INFINITY; lR[j] = 0.0f; }
+
+  auto qS = qT.slice(0, q0);
+  auto qC = qk_op.get_left_input_cooperative_tensor<T, T, float>();
+  qC.load(qS);
+
+  auto tile = [&](thread auto& kS, thread auto& vS, const int valid) {
+    auto sC = qk_op.get_destination_cooperative_tensor<decltype(qT), decltype(kT), float>();
+    qk_op.run(qC, kS, sC);
+    #pragma unroll
+    for (uint16_t i = 0; i < sC.get_capacity(); ++i)
+      if (sC.is_valid_element(i))
+        sC[i] = (sC.get_multidimensional_index(i)[0] < valid) ? sC[i] * a.scale : -INFINITY;
+    reduce_rows(sC, tR, reduction_operation::max, -INFINITY);
+    bool moved = false;
+    #pragma unroll
+    for (uint16_t j = 0; j < mR.get_capacity(); ++j) {
+      if (mR.is_valid_element(j)) {
+        const float mn = max(mR[j], tR[j]);
+        aR[j] = exp(mR[j] - mn);
+        moved = moved || (aR[j] != 1.0f);
+        mR[j] = mn;
+      }
+    }
+    #pragma unroll
+    for (uint16_t i = 0; i < sC.get_capacity(); ++i)
+      if (sC.is_valid_element(i))
+        sC[i] = exp(sC[i] - *mR.map_iterator(sC.get_iterator(i)));
+    reduce_rows(sC, tR, reduction_operation::sum, 0.0f);
+    #pragma unroll
+    for (uint16_t j = 0; j < mR.get_capacity(); ++j)
+      if (mR.is_valid_element(j)) lR[j] = lR[j] * aR[j] + tR[j];
+    if (simd_any(moved)) {
+      #pragma unroll
+      for (uint16_t i = 0; i < oC.get_capacity(); ++i)
+        if (oC.is_valid_element(i)) oC[i] *= *aR.map_iterator(oC.get_iterator(i));
+    }
+    auto pC = pv_op.get_left_input_cooperative_tensor<float, T, float>(sC);
+    pv_op.run(pC, vS, oC);
+  };
+  int k0 = 0;
+  for (; k0 + BC <= sk; k0 += BC) {
+    auto kS = kT.template slice<D, BC>(0, k0);
+    auto vS = vT.template slice<D, BC>(0, k0);
+    tile(kS, vS, BC);
+  }
+  if (k0 < sk) {  // ragged tail: bounds-checked slices, keys past seq_k masked
+    auto kS = kT.slice(0, k0);
+    auto vS = vT.slice(0, k0);
+    tile(kS, vS, sk - k0);
+  }
+
+  #pragma unroll
+  for (uint16_t i = 0; i < oC.get_capacity(); ++i) {
+    if (oC.is_valid_element(i)) {
+      auto idx = oC.get_multidimensional_index(i);
+      const int r = q0 + idx[1];
+      if (r < sq)
+        ob[(ulong)r * a.o_row + idx[0]] = T(oC[i] / *lR.map_iterator(oC.get_iterator(i)));
+    }
+  }
+}
+
+kernel void ct2_mpp_flash_attn_float(device float* q [[buffer(0)]], device float* k [[buffer(1)]],
+                                     device float* v [[buffer(2)]], device float* o [[buffer(3)]],
+                                     constant CT2MppFlashAttnArgs& a [[buffer(4)]],
+                                     uint2 tg [[threadgroup_position_in_grid]],
+                                     uint sg [[simdgroup_index_in_threadgroup]]) {
+  ct2_mpp_flash_attn_impl<float>(q, k, v, o, a, tg, sg);
+}
+
+kernel void ct2_mpp_flash_attn_half(device half* q [[buffer(0)]], device half* k [[buffer(1)]],
+                                    device half* v [[buffer(2)]], device half* o [[buffer(3)]],
+                                    constant CT2MppFlashAttnArgs& a [[buffer(4)]],
+                                    uint2 tg [[threadgroup_position_in_grid]],
+                                    uint sg [[simdgroup_index_in_threadgroup]]) {
+  ct2_mpp_flash_attn_impl<half>(q, k, v, o, a, tg, sg);
+}
 )MSL";
     }
 
