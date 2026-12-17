@@ -193,6 +193,35 @@ constant uint CT2_SDPA_SG = 4;       // SIMD-groups (of 32 lanes) per row
 constant uint CT2_SDPA_MAX_D = 256;  // max head depth; the host routes here only when
                                      // depth <= this (8 accumulator registers per lane)
 
+// Score modifiers from dot_product_attention (upstream #2211's Gemma 2 features), all
+// zero for a plain softmax. softcap > 0 applies cap * tanh(score / cap) to the scaled
+// score. window > 0 restricts the row to keys [first, len), with first computed exactly
+// as primitives<CPU>::mask_attention_window does: position = offset + q + 1 (q = the row's
+// index within its (batch, head) block), clamped to lengths[row] when lengths are given,
+// and first = max(0, position - window).
+struct CT2SdpaMaskArgs {
+  float softcap;
+  uint window;
+  uint offset;
+};
+
+inline float ct2_sdpa_softcap(float score, float softcap) {
+  // Clamp the tanh argument: Metal's fast-math tanh overflows to NaN on large inputs
+  // (the 2026-06 Gemma 2 GELU bug). tanh(+-15) is already +-1 in float.
+  return softcap > 0.0f ? softcap * tanh(clamp(score / softcap, -15.0f, 15.0f)) : score;
+}
+
+inline uint ct2_sdpa_row_first(constant CT2SdpaMaskArgs& mk, device const int* lengths,
+                               uint has_lengths, uint row, uint rows_per_bh, uint len) {
+  if (mk.window == 0u)
+    return 0u;
+  long position = (long)mk.offset + (long)(row % rows_per_bh) + 1;
+  if (has_lengths != 0u)
+    position = min(position, (long)max(0, lengths[row]));
+  const long first = max(0L, position - (long)mk.window);
+  return (uint)min(first, (long)len);
+}
+
 // Online-softmax scan of keys [begin, end) of one score row: this thread's SIMD-group
 // takes keys begin + simd_group, + CT2_SDPA_SG, ... and folds each into its running
 // partial (max m, denominator l_sum, weighted-V accumulator acc[dims_per_lane]).
@@ -202,7 +231,7 @@ template <typename T>
 inline void ct2_sdpa_scan(device const T* q_row,
                           device const T* k_base,
                           device const T* v_base,
-                          uint begin, uint end, uint depth, float scale,
+                          uint begin, uint end, uint depth, float scale, float softcap,
                           uint simd_lane, uint simd_group, uint dims_per_lane,
                           thread float& m, thread float& l_sum, thread float* acc) {
   for (uint t = begin + simd_group; t < end; t += CT2_SDPA_SG) {
@@ -210,7 +239,7 @@ inline void ct2_sdpa_scan(device const T* q_row,
     float partial = 0.0f;
     for (uint j = simd_lane; j < depth; j += 32u)
       partial += (float)q_row[j] * (float)k_row[j];
-    const float score = simd_sum(partial) * scale;
+    const float score = ct2_sdpa_softcap(simd_sum(partial) * scale, softcap);
 
     const float m_new = max(m, score);
     const float rescale = exp(m - m_new);
@@ -275,6 +304,7 @@ inline void ct2_sdpa_impl(device const T* q_buf,
                           device const int* lengths,
                           uint num_keys, uint kv_stride, uint depth, uint rows_per_bh,
                           float scale, uint has_lengths,
+                          constant CT2SdpaMaskArgs& mk,
                           uint row, uint simd_lane, uint simd_group,
                           threadgroup float* tg_m,
                           threadgroup float* tg_l,
@@ -286,8 +316,11 @@ inline void ct2_sdpa_impl(device const T* q_buf,
   device T* out_row = out + (ulong)row * depth;
 
   const uint len = ct2_sdpa_row_len(lengths, has_lengths, num_keys, row);
+  const uint first = ct2_sdpa_row_first(mk, lengths, has_lengths, row, rows_per_bh, len);
 
-  if (len == 0u) {  // SoftMax contract: fully masked row → exact zeros
+  // SoftMax contract: fully masked row → exact zeros. A window that leaves no key
+  // (first >= len) is treated the same way.
+  if (first >= len) {
     for (uint j = simd_group * 32u + simd_lane; j < depth; j += CT2_SDPA_SG * 32u)
       out_row[j] = T(0);
     return;
@@ -300,11 +333,11 @@ inline void ct2_sdpa_impl(device const T* q_buf,
   for (uint i = 0u; i < dims_per_lane; ++i)
     acc[i] = 0.0f;
 
-  ct2_sdpa_scan<T>(q_row, k_base, v_base, 0u, len, depth, scale,
+  ct2_sdpa_scan<T>(q_row, k_base, v_base, first, len, depth, scale, mk.softcap,
                    simd_lane, simd_group, dims_per_lane, m, l_sum, acc);
 
-  // Merge the per-SIMD-group partials. len > 0 guarantees group 0 saw key 0, so the
-  // global max is finite.
+  // Merge the per-SIMD-group partials. first < len guarantees group 0 saw key `first`,
+  // so the global max is finite.
   ct2_sdpa_publish(m, l_sum, acc, simd_lane, simd_group, dims_per_lane, tg_m, tg_l, tg_acc);
 
   if (simd_group == 0u) {
@@ -334,6 +367,7 @@ kernel void ct2_sdpa_float(device const float* q      [[buffer(0)]],
                            constant float& scale       [[buffer(8)]],
                            constant uint& has_lengths  [[buffer(9)]],
                            constant uint& kv_stride    [[buffer(10)]],
+                           constant CT2SdpaMaskArgs& mk [[buffer(13)]],
                            uint row [[threadgroup_position_in_grid]],
                            uint simd_lane [[thread_index_in_simdgroup]],
                            uint simd_group [[simdgroup_index_in_threadgroup]]) {
@@ -341,7 +375,7 @@ kernel void ct2_sdpa_float(device const float* q      [[buffer(0)]],
   threadgroup float tg_l[CT2_SDPA_SG];
   threadgroup float tg_acc[CT2_SDPA_SG * CT2_SDPA_MAX_D];
   ct2_sdpa_impl<float>(q, k, v, out, lengths, num_keys, kv_stride, depth, rows_per_bh, scale,
-                       has_lengths, row, simd_lane, simd_group, tg_m, tg_l, tg_acc);
+                       has_lengths, mk, row, simd_lane, simd_group, tg_m, tg_l, tg_acc);
 }
 
 kernel void ct2_sdpa_half(device const half* q       [[buffer(0)]],
@@ -355,6 +389,7 @@ kernel void ct2_sdpa_half(device const half* q       [[buffer(0)]],
                           constant float& scale       [[buffer(8)]],
                           constant uint& has_lengths  [[buffer(9)]],
                           constant uint& kv_stride    [[buffer(10)]],
+                          constant CT2SdpaMaskArgs& mk [[buffer(13)]],
                           uint row [[threadgroup_position_in_grid]],
                           uint simd_lane [[thread_index_in_simdgroup]],
                           uint simd_group [[simdgroup_index_in_threadgroup]]) {
@@ -362,7 +397,7 @@ kernel void ct2_sdpa_half(device const half* q       [[buffer(0)]],
   threadgroup float tg_l[CT2_SDPA_SG];
   threadgroup float tg_acc[CT2_SDPA_SG * CT2_SDPA_MAX_D];
   ct2_sdpa_impl<half>(q, k, v, out, lengths, num_keys, kv_stride, depth, rows_per_bh, scale,
-                      has_lengths, row, simd_lane, simd_group, tg_m, tg_l, tg_acc);
+                      has_lengths, mk, row, simd_lane, simd_group, tg_m, tg_l, tg_acc);
 }
 
 // ---- Split-K fused SDPA (flash-decoding) ----  the single-pass kernel above launches one
@@ -384,6 +419,7 @@ inline void ct2_sdpa_split_impl(device const T* q_buf,
                                 device const int* lengths,
                                 uint num_keys, uint kv_stride, uint depth, uint rows_per_bh,
                                 float scale, uint has_lengths, uint num_splits, uint chunk,
+                                constant CT2SdpaMaskArgs& mk,
                                 uint row, uint split, uint simd_lane, uint simd_group,
                                 threadgroup float* tg_m,
                                 threadgroup float* tg_l,
@@ -395,10 +431,12 @@ inline void ct2_sdpa_split_impl(device const T* q_buf,
   device float* part = partials + ((ulong)row * num_splits + split) * (depth + 2u);
 
   const uint len = ct2_sdpa_row_len(lengths, has_lengths, num_keys, row);
-  const uint begin = split * chunk;
-  const uint end = min(begin + chunk, len);
+  const uint first = ct2_sdpa_row_first(mk, lengths, has_lengths, row, rows_per_bh, len);
+  // Chunks still tile [0, num_keys); a window clips the row's live range to [first, len).
+  const uint begin = max(split * chunk, first);
+  const uint end = min(split * chunk + chunk, len);
 
-  if (begin >= len) {  // uniform across the threadgroup
+  if (begin >= end) {  // uniform across the threadgroup
     if (simd_group == 0u && simd_lane == 0u) {
       part[0] = -INFINITY;
       part[1] = 0.0f;
@@ -415,10 +453,10 @@ inline void ct2_sdpa_split_impl(device const T* q_buf,
   for (uint i = 0u; i < dims_per_lane; ++i)
     acc[i] = 0.0f;
 
-  ct2_sdpa_scan<T>(q_row, k_base, v_base, begin, end, depth, scale,
+  ct2_sdpa_scan<T>(q_row, k_base, v_base, begin, end, depth, scale, mk.softcap,
                    simd_lane, simd_group, dims_per_lane, m, l_sum, acc);
 
-  // begin < len guarantees group 0 saw key `begin`, so the chunk max is finite.
+  // begin < end guarantees group 0 saw key `begin`, so the chunk max is finite.
   ct2_sdpa_publish(m, l_sum, acc, simd_lane, simd_group, dims_per_lane, tg_m, tg_l, tg_acc);
 
   if (simd_group == 0u) {
@@ -453,6 +491,7 @@ kernel void ct2_sdpa_split_float(device const float* q      [[buffer(0)]],
                                  constant uint& kv_stride    [[buffer(10)]],
                                  constant uint& num_splits   [[buffer(11)]],
                                  constant uint& chunk        [[buffer(12)]],
+                                 constant CT2SdpaMaskArgs& mk [[buffer(13)]],
                                  uint2 tg [[threadgroup_position_in_grid]],
                                  uint simd_lane [[thread_index_in_simdgroup]],
                                  uint simd_group [[simdgroup_index_in_threadgroup]]) {
@@ -460,7 +499,7 @@ kernel void ct2_sdpa_split_float(device const float* q      [[buffer(0)]],
   threadgroup float tg_l[CT2_SDPA_SG];
   threadgroup float tg_acc[CT2_SDPA_SG * CT2_SDPA_MAX_D];
   ct2_sdpa_split_impl<float>(q, k, v, partials, lengths, num_keys, kv_stride, depth,
-                             rows_per_bh, scale, has_lengths, num_splits, chunk,
+                             rows_per_bh, scale, has_lengths, num_splits, chunk, mk,
                              tg.y, tg.x, simd_lane, simd_group, tg_m, tg_l, tg_acc);
 }
 
@@ -477,6 +516,7 @@ kernel void ct2_sdpa_split_half(device const half* q       [[buffer(0)]],
                                 constant uint& kv_stride    [[buffer(10)]],
                                 constant uint& num_splits   [[buffer(11)]],
                                 constant uint& chunk        [[buffer(12)]],
+                                constant CT2SdpaMaskArgs& mk [[buffer(13)]],
                                 uint2 tg [[threadgroup_position_in_grid]],
                                 uint simd_lane [[thread_index_in_simdgroup]],
                                 uint simd_group [[simdgroup_index_in_threadgroup]]) {
@@ -484,7 +524,7 @@ kernel void ct2_sdpa_split_half(device const half* q       [[buffer(0)]],
   threadgroup float tg_l[CT2_SDPA_SG];
   threadgroup float tg_acc[CT2_SDPA_SG * CT2_SDPA_MAX_D];
   ct2_sdpa_split_impl<half>(q, k, v, partials, lengths, num_keys, kv_stride, depth,
-                            rows_per_bh, scale, has_lengths, num_splits, chunk,
+                            rows_per_bh, scale, has_lengths, num_splits, chunk, mk,
                             tg.y, tg.x, simd_lane, simd_group, tg_m, tg_l, tg_acc);
 }
 
@@ -509,6 +549,10 @@ inline void ct2_sdpa_combine_impl(device const float* partials,
   float m_all = -INFINITY;
   for (uint s = 0u; s < num_splits; ++s)
     m_all = max(m_all, part[s * stride]);
+  if (m_all == -INFINITY) {  // every split empty: a window left the row no key
+    *o_ptr = T(0);
+    return;
+  }
   float l_all = 0.0f;
   float o = 0.0f;
   for (uint s = 0u; s < num_splits; ++s) {

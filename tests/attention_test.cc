@@ -476,6 +476,102 @@ namespace {
   }
 }
 
+// Fused Metal SDPA with Gemma 2's score modifiers (softcap, causal window) against an
+// independent double-precision reference, single pass and forced split-K. The reference
+// follows dot_product_attention: score = softcap(scale * q.k), row keys [first, len) with
+// first = max(0, min(offset + q + 1, len) - window); a row with no key is all zeros.
+TEST(MetalFusedSdpaTest, SoftcapAndWindowMatchReference) {
+  constexpr dim_t B = 2, H = 2, D = 64;
+  const float scale = 0.5f;  // large enough that a softcap of 5 really bends scores
+  uint32_t state = 7;
+  auto next = [&state]() {
+    state = state * 1664525u + 1013904223u;
+    return static_cast<float>(state >> 8) / static_cast<float>(1u << 23) - 1.f;
+  };
+  for (const dim_t R : {1, 3, 8})
+  for (const dim_t N : {1, 9, 200})
+  for (const float softcap : {0.f, 5.f})
+  for (const dim_t window : {0, 1, 4, 64})
+  for (const dim_t offset : {dim_t(0), N > R ? N - R : dim_t(0)})
+  for (const bool with_lengths : {false, true})
+  for (const dim_t splits : {1, 3, 7})
+  for (const DataType dtype : {DataType::FLOAT32, DataType::FLOAT16}) {
+    if (splits > N)
+      continue;
+    SCOPED_TRACE(::testing::Message() << "R=" << R << " N=" << N << " softcap=" << softcap
+                 << " window=" << window << " offset=" << offset << " lengths="
+                 << with_lengths << " splits=" << splits
+                 << " fp16=" << (dtype == DataType::FLOAT16));
+    std::vector<float> q(B * H * R * D), k(B * H * N * D), v(B * H * N * D);
+    for (auto* vec : {&q, &k, &v})
+      for (auto& x : *vec)
+        x = next();
+    const dim_t rows = B * H * R;
+    std::vector<int32_t> lengths(rows);
+    for (dim_t r = 0; r < rows; ++r)
+      lengths[r] = int32_t((r * 7 + 3) % (N + 1));  // includes 0 (fully masked rows)
+
+    // Round inputs to the tested type so the reference sees what the kernel sees.
+    const StorageView qs = StorageView({B, H, R, D}, q).to(dtype);
+    const StorageView ks = StorageView({B, H, N, D}, k).to(dtype);
+    const StorageView vs = StorageView({B, H, N, D}, v).to(dtype);
+    const std::vector<float> qr = qs.to_float32().to_vector<float>();
+    const std::vector<float> kr = ks.to_float32().to_vector<float>();
+    const std::vector<float> vr = vs.to_float32().to_vector<float>();
+
+    std::vector<float> expected(rows * D, 0.f);
+    for (dim_t row = 0; row < rows; ++row) {
+      const dim_t bh = row / R, qi = row % R;
+      const dim_t len = with_lengths ? std::max<int32_t>(0, lengths[row]) : N;
+      dim_t first = 0;
+      if (window > 0) {
+        dim_t position = offset + qi + 1;
+        if (with_lengths)
+          position = std::min(position, len);
+        first = std::min(len, std::max<dim_t>(0, position - window));
+      }
+      if (first >= len)
+        continue;  // zeros
+      std::vector<double> sc(len - first);
+      double mx = -INFINITY;
+      for (dim_t t = first; t < len; ++t) {
+        double dot = 0;
+        for (dim_t d = 0; d < D; ++d)
+          dot += double(qr[row * D + d]) * kr[(bh * N + t) * D + d];
+        double score = dot * scale;
+        if (softcap > 0)
+          score = softcap * std::tanh(score / softcap);
+        sc[t - first] = score;
+        mx = std::max(mx, score);
+      }
+      double sum = 0;
+      for (auto& x : sc) { x = std::exp(x - mx); sum += x; }
+      for (dim_t d = 0; d < D; ++d) {
+        double o = 0;
+        for (dim_t t = first; t < len; ++t)
+          o += sc[t - first] * vr[(bh * N + t) * D + d];
+        expected[row * D + d] = float(o / sum);
+      }
+    }
+
+    const StorageView qm = qs.to(Device::METAL), km = ks.to(Device::METAL),
+                      vm = vs.to(Device::METAL);
+    const StorageView lm = StorageView({rows}, lengths).to(Device::METAL);
+    const int32_t* lp = with_lengths ? lm.data<int32_t>() : nullptr;
+    StorageView out({B, H, R, D}, dtype, Device::METAL);
+    if (dtype == DataType::FLOAT32)
+      metal::sdpa_split(qm.data<float>(), km.data<float>(), vm.data<float>(), lp,
+                        out.data<float>(), rows, R, N, N * D, D, scale, splits,
+                        softcap, window, offset);
+    else
+      metal::sdpa_split(qm.data<float16_t>(), km.data<float16_t>(), vm.data<float16_t>(), lp,
+                        out.data<float16_t>(), rows, R, N, N * D, D, scale, splits,
+                        softcap, window, offset);
+    expect_storage_eq(out.to_float32().to(Device::CPU), StorageView({B, H, R, D}, expected),
+                      dtype == DataType::FLOAT16 ? 1e-2f : 1e-4f);
+  }
+}
+
 TEST(MetalAttentionMaskTest, WindowMatchesCpuPrimitive) {
   for (const dim_t queries : {1, 3, 5})
   for (const dim_t keys : {1, 7, 33, 130})
