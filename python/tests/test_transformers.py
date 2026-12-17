@@ -835,6 +835,9 @@ class TestWhisper:
 
         assert model.is_multilingual == (not model_name.endswith(".en"))
 
+        with pytest.raises(ValueError, match="The number of prompts must match"):
+            model.generate(features, [])
+
         if model.is_multilingual:
             for result in model.detect_language(features):
                 best_lang, best_prob = result[0]
@@ -1269,6 +1272,37 @@ class TestWav2Vec2Bert:
         transcription = transcription[0].replace(processor.tokenizer.unk_token, "")
 
         assert transcription == expected_transcription[0]
+
+    @test_utils.only_on_linux
+    def test_transformers_wav2vec2bert_logits(self, tmp_dir):
+        import torch
+        import transformers
+
+        # The hidden size (1024 by default) is fixed by the depthwise convolution.
+        # vocab_size counts the 9 tokens below, including the word delimiter "|".
+        config = transformers.Wav2Vec2BertConfig(
+            num_hidden_layers=1, intermediate_size=64, vocab_size=9, add_adapter=True
+        )
+        model = transformers.Wav2Vec2BertForCTC(config).eval()
+        model.save_pretrained(str(tmp_dir))
+        tokens = "<pad> <s> </s> <unk> | a b c d".split()
+        vocab = {t: i for i, t in enumerate(tokens)}
+        tmp_dir.join("vocab.json").write(json.dumps(vocab))
+        transformers.Wav2Vec2CTCTokenizer(
+            str(tmp_dir.join("vocab.json"))
+        ).save_pretrained(str(tmp_dir))
+
+        output_dir = str(tmp_dir.join("ct2"))
+        ctranslate2.converters.TransformersConverter(str(tmp_dir)).convert(
+            output_dir, quantization="float32"
+        )
+        features = torch.randn(1, 40, config.feature_projection_input_dim)
+        expected = model(input_features=features).logits[0].detach().numpy()
+
+        ct2_model = ctranslate2.models.Wav2Vec2Bert(output_dir, device="cpu")
+        output = ct2_model.encode(ctranslate2.StorageView.from_array(features.numpy()))
+
+        np.testing.assert_allclose(np.array(output)[0], expected, rtol=1e-3, atol=1e-4)
 
 
 @test_utils.only_on_linux
@@ -1775,3 +1809,49 @@ def test_get_rotary_params_keeps_rope_theta_when_scaling_is_set():
     assert scaling_type is None
     assert scaling_factor == 1
     assert rope_theta == 123456.0
+
+
+@test_utils.only_on_linux
+def test_transformers_llama3_rope_scaling(clear_transformers_cache, tmp_dir):
+    import torch
+    import transformers
+
+    model_name = "hf-internal-testing/tiny-random-LlamaForCausalLM"
+    config = transformers.AutoConfig.from_pretrained(model_name)
+    # With head_dim 4 and rope_theta 10000 the two RoPE wavelengths are about 6
+    # and 628 positions: the first is kept, the second is divided by the factor.
+    config.rope_scaling = {
+        "rope_type": "llama3",
+        "rope_theta": 10000.0,
+        "factor": 8.0,
+        "low_freq_factor": 1.0,
+        "high_freq_factor": 4.0,
+        "original_max_position_embeddings": 64,
+    }
+    model = transformers.AutoModelForCausalLM.from_pretrained(model_name, config=config)
+    tokenizer = transformers.AutoTokenizer.from_pretrained(model_name)
+
+    # The random weights barely use position; sharpen attention so that a RoPE
+    # error shows in the logits (about 3e-2 instead of 3e-4).
+    with torch.no_grad():
+        for layer in model.model.layers:
+            layer.self_attn.q_proj.weight.mul_(10)
+            layer.self_attn.k_proj.weight.mul_(10)
+
+    model_dir = str(tmp_dir.join("llama3_rope_model"))
+    model.save_pretrained(model_dir)
+    tokenizer.save_pretrained(model_dir)
+
+    converter = ctranslate2.converters.TransformersConverter(model_dir)
+    output_dir = converter.convert(str(tmp_dir.join("ctranslate2_model")))
+
+    # Past original_max_position_embeddings, where the scaling changes the result.
+    ids = list(range(100, 300))
+    with torch.no_grad():
+        ref_logits = model(torch.tensor([ids])).logits.numpy()
+
+    generator = ctranslate2.Generator(output_dir)
+    logits = np.array(generator.forward_batch([tokenizer.convert_ids_to_tokens(ids)]))
+
+    assert logits.shape == ref_logits.shape
+    np.testing.assert_array_almost_equal(logits, ref_logits)

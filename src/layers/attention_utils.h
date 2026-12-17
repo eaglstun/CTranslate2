@@ -26,6 +26,12 @@ namespace ctranslate2 {
                                Alibi* alibi = nullptr,
                                StorageView* position_bias = nullptr,
                                bool interleaved_queries = false,
+                               dim_t window = 0,
+                               dim_t offset = 0,
+                               float attn_logit_softcapping = 0,
+                               dim_t bidirectional_window = 0,
+                               // Fork (Metal capacity-strided KV cache). Kept LAST so
+                               // upstream's positional callers are unaffected.
                                dim_t logical_key_length = 0,
                                dim_t kv_stride = 0);
 

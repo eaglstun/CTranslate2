@@ -81,6 +81,25 @@ struct SoftmaxArgs {
   uint log_output;
 };
 
+struct TimestampRulesArgs {
+  ulong depth;
+  ulong timestamp_begin;
+  ulong timestamp_end;
+  float mask_value;
+};
+
+struct MergedMaskArgs {
+  ulong rows;
+  ulong self_size;
+  ulong memory_size;
+  ulong query_size;
+  ulong offset;
+  ulong window;
+  ulong right_window;
+  uint has_self_lengths;
+  uint has_memory_lengths;
+};
+
 struct FusedAttentionArgs {
   uint batch_size;
   uint query_length;
@@ -320,6 +339,13 @@ struct MedianFilterArgs {
   ulong width;
 };
 
+struct Pad1DArgs {
+  ulong total;
+  ulong n;
+  ulong left;
+  ulong out_len;
+};
+
 struct TopPMaskArgs {
   uint batch_size;
   uint depth;
@@ -470,6 +496,24 @@ REPETITION_PENALTY_KERNEL(repetition_penalty_f32, float, float, float)
 REPETITION_PENALTY_KERNEL(repetition_penalty_f16, half, float, half)
 REPETITION_PENALTY_KERNEL(repetition_penalty_bf16, ushort, bf16_to_f32, f32_to_bf16)
 
+struct AttentionWindowArgs { ulong rows, queries, keys, offset, window, has_lengths; };
+#define ATTENTION_WINDOW_KERNEL(NAME, TYPE, MASKED) \
+kernel void NAME(device TYPE* scores [[buffer(0)]], \
+                 device const int* lengths [[buffer(1)]], \
+                 constant AttentionWindowArgs& a [[buffer(2)]], \
+                 uint row [[threadgroup_position_in_grid]], \
+                 uint tid [[thread_index_in_threadgroup]], \
+                 uint nt [[threads_per_threadgroup]]) { \
+  if (row >= a.rows) return; \
+  ulong position = a.offset + row % a.queries + 1; \
+  if (a.has_lengths) position = min(position, ulong(max(0, lengths[row]))); \
+  const ulong first = min(a.keys, position > a.window ? position - a.window : 0); \
+  for (ulong key = tid; key < first; key += nt) scores[ulong(row)*a.keys+key] = MASKED; \
+}
+ATTENTION_WINDOW_KERNEL(attention_window_f32, float, -INFINITY)
+ATTENTION_WINDOW_KERNEL(attention_window_f16, half, half(-INFINITY))
+ATTENTION_WINDOW_KERNEL(attention_window_bf16, ushort, f32_to_bf16(-INFINITY))
+
 kernel void prepare_length_mask(device const int* lengths [[buffer(0)]],
                                 device int* mask [[buffer(1)]],
                                 constant LengthMaskArgs& args [[buffer(2)]],
@@ -488,6 +532,30 @@ kernel void prepare_length_mask(device const int* lengths [[buffer(0)]],
     mask[gid] = length;
   }
 }
+
+#define MERGED_MASK_KERNEL(NAME, TYPE, NEG_INF) \
+kernel void NAME(device TYPE* scores [[buffer(0)]], \
+                 device const int* self_lengths [[buffer(1)]], \
+                 device const int* memory_lengths [[buffer(2)]], \
+                 constant MergedMaskArgs& args [[buffer(3)]], \
+                 uint gid [[thread_position_in_grid]]) { \
+  const ulong width = args.self_size + args.memory_size; \
+  if (ulong(gid) >= args.rows * width) return; \
+  const ulong row = ulong(gid) / width, col = ulong(gid) % width; \
+  const ulong pos = args.offset + row % args.query_size + 1; \
+  const long length = args.has_self_lengths ? self_lengths[row] : long(args.self_size); \
+  const bool padded_query = args.right_window && long(row % args.query_size) >= length; \
+  const ulong first = !padded_query && args.window && pos > args.window ? pos - args.window : 0; \
+  const long self_end = args.right_window ? min(length, long(pos - 1 + args.right_window)) : length; \
+  const long memory_end = args.has_memory_lengths ? memory_lengths[row] : long(args.memory_size); \
+  if (col < args.self_size ? (col < first || long(col) >= self_end) \
+                          : long(col - args.self_size) >= memory_end) \
+    scores[gid] = NEG_INF; \
+}
+
+MERGED_MASK_KERNEL(merged_mask_f32, float, -INFINITY)
+MERGED_MASK_KERNEL(merged_mask_f16, half, half(-INFINITY))
+MERGED_MASK_KERNEL(merged_mask_bf16, ushort, ushort(0xff80))
 
 kernel void unary_f32(device const float* x [[buffer(0)]],
                       device float* y [[buffer(1)]],
@@ -2177,6 +2245,24 @@ MEDIAN_FILTER_KERNEL(median_filter_f32, float, load_value<float>, store_value<fl
 MEDIAN_FILTER_KERNEL(median_filter_f16, half, load_value<half>, store_value<half>)
 MEDIAN_FILTER_KERNEL(median_filter_bf16, ushort, load_value_bf16, store_value_bf16)
 
+kernel void pad1d_f32(device const float* input [[buffer(0)]],
+                      device float* output [[buffer(1)]],
+                      constant Pad1DArgs& args [[buffer(2)]],
+                      uint gid [[thread_position_in_grid]]) {
+  const ulong index = (ulong)gid;
+  if (index >= args.total) return;
+  const ulong row = index / args.out_len;
+  const long p = long(index % args.out_len);
+  const long n = long(args.n);
+  long x = p - long(args.left);
+  if (x < 0) {
+    x = -x;                  // mirror around index 0
+  } else if (x >= n) {
+    x = 2 * (n - 1) - x;     // mirror around index n - 1
+  }
+  output[index] = input[row * args.n + ulong(x)];
+}
+
 #define ALIBI_ADD_KERNEL(NAME, TYPE, LOAD, STORE)                                      \
 kernel void NAME(device const TYPE* input [[buffer(0)]],                               \
                  device const TYPE* alibi [[buffer(1)]],                               \
@@ -2404,6 +2490,78 @@ kernel void NAME(device const TYPE* x [[buffer(0)]],                            
 SOFTMAX_KERNEL(softmax_f32, float, load_value<float>, store_value<float>)
 SOFTMAX_KERNEL(softmax_f16, half, load_value<half>, store_value<half>)
 SOFTMAX_KERNEL(softmax_bf16, ushort, load_value_bf16, store_value_bf16)
+
+// One threadgroup owns a row. Mask before reducing, and only revisit the
+// timestamp range for the stable FP32 logsumexp (no vocabulary-sized scratch).
+#define TIMESTAMP_RULES_KERNEL(NAME, TYPE, LOAD, STORE)                              \
+kernel void NAME(device TYPE* logits [[buffer(0)]],                                \
+                 device const int* rules [[buffer(1)]],                            \
+                 constant TimestampRulesArgs& args [[buffer(2)]],                  \
+                 threadgroup float* scratch [[threadgroup(0)]],                    \
+                 uint row [[threadgroup_position_in_grid]],                        \
+                 uint tid [[thread_index_in_threadgroup]],                         \
+                 uint nt [[threads_per_threadgroup]],                              \
+                 uint lane [[thread_index_in_simdgroup]],                          \
+                 uint simd_id [[simdgroup_index_in_threadgroup]],                   \
+                 uint simd_groups [[simdgroups_per_threadgroup]]) {                \
+  const ulong offset = ulong(row) * args.depth;                                     \
+  rules += ulong(row) * 7;                                                         \
+  const bool check = rules[6] != 0;                                                \
+  float max_text = -INFINITY, max_timestamp = -INFINITY;                            \
+  for (ulong i = tid; i < args.depth; i += nt) {                                   \
+    bool masked = false;                                                          \
+    for (uint r = 0; r < 3; ++r)                                                  \
+      masked |= long(i) >= rules[2 * r] && long(i) < rules[2 * r + 1];             \
+    if (masked) STORE(logits, offset + i, args.mask_value);                        \
+    if (check) {                                                                  \
+      const float value = LOAD(logits, offset + i);                               \
+      if (i < args.timestamp_begin) max_text = max(max_text, value);              \
+      else if (i <= args.timestamp_end)                                          \
+        max_timestamp = max(max_timestamp, value);                               \
+    }                                                                             \
+  }                                                                               \
+  if (!check) return;                                                             \
+  const float text_partial = simd_max(max_text);                                  \
+  const float timestamp_partial = simd_max(max_timestamp);                        \
+  if (lane == 0) {                                                                \
+    scratch[simd_id] = text_partial;                                              \
+    scratch[simd_groups + simd_id] = timestamp_partial;                           \
+  }                                                                               \
+  threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);         \
+  if (simd_id == 0) {                                                             \
+    const float text = simd_max(lane < simd_groups ? scratch[lane] : -INFINITY);   \
+    const float timestamp = simd_max(                                             \
+      lane < simd_groups ? scratch[simd_groups + lane] : -INFINITY);               \
+    if (lane == 0) {                                                              \
+      scratch[2 * simd_groups] = text;                                            \
+      scratch[2 * simd_groups + 1] = timestamp;                                   \
+    }                                                                             \
+  }                                                                               \
+  threadgroup_barrier(mem_flags::mem_threadgroup);                                 \
+  max_timestamp = scratch[2 * simd_groups + 1];                                    \
+  float sum = 0;                                                                   \
+  if (isfinite(max_timestamp))                                                    \
+    for (ulong i = args.timestamp_begin + tid; i <= args.timestamp_end; i += nt)   \
+      sum += exp(LOAD(logits, offset + i) - max_timestamp);                        \
+  const float sum_partial = simd_sum(sum);                                         \
+  if (lane == 0) scratch[simd_id] = sum_partial;                                   \
+  threadgroup_barrier(mem_flags::mem_threadgroup);                                 \
+  if (simd_id == 0) {                                                             \
+    const float total = simd_sum(lane < simd_groups ? scratch[lane] : 0.f);        \
+    const float log_mass = isfinite(max_timestamp)                                \
+      ? max_timestamp + log(total) : max_timestamp;                               \
+    if (lane == 0)                                                                \
+      scratch[2 * simd_groups + 2] = log_mass > scratch[2 * simd_groups];           \
+  }                                                                               \
+  threadgroup_barrier(mem_flags::mem_threadgroup);                                 \
+  if (scratch[2 * simd_groups + 2])                                                \
+    for (ulong i = tid; i < args.timestamp_begin; i += nt)                         \
+      STORE(logits, offset + i, args.mask_value);                                 \
+}
+
+TIMESTAMP_RULES_KERNEL(timestamp_rules_f32, float, load_value<float>, store_value<float>)
+TIMESTAMP_RULES_KERNEL(timestamp_rules_f16, half, load_value<half>, store_value<half>)
+TIMESTAMP_RULES_KERNEL(timestamp_rules_bf16, ushort, load_value_bf16, store_value_bf16)
 
 // Fuses the two decoder attention GEMMs and the intervening softmax. The
 // input layout is [matrix_batch, query/key_length, depth], where
@@ -2798,7 +2956,9 @@ IM2COL_KERNEL(im2col_conv1d_f32, float)
 IM2COL_KERNEL(im2col_conv1d_f16, half)
 IM2COL_KERNEL(im2col_conv1d_bf16, ushort)
 
-)METAL";
+)METAL"
+#include "mps/precise_dense_metal.h"
+;
 
       struct ElementwiseArgs {
         uint64_t size;
@@ -2847,6 +3007,25 @@ IM2COL_KERNEL(im2col_conv1d_bf16, ushort)
         uint64_t depth;
         uint32_t has_lengths;
         uint32_t log_output;
+      };
+
+      struct TimestampRulesArgs {
+        uint64_t depth;
+        uint64_t timestamp_begin;
+        uint64_t timestamp_end;
+        float mask_value;
+      };
+
+      struct MergedMaskArgs {
+        uint64_t rows;
+        uint64_t self_size;
+        uint64_t memory_size;
+        uint64_t query_size;
+        uint64_t offset;
+        uint64_t window;
+        uint64_t right_window;
+        uint32_t has_self_lengths;
+        uint32_t has_memory_lengths;
       };
 
       struct FusedAttentionArgs {
@@ -3086,6 +3265,13 @@ IM2COL_KERNEL(im2col_conv1d_bf16, ushort)
         uint64_t total;
         uint64_t depth;
         uint64_t width;
+      };
+
+      struct Pad1DArgs {
+        uint64_t total;
+        uint64_t n;
+        uint64_t left;
+        uint64_t out_len;
       };
 
       struct TopPMaskArgs {
@@ -4418,6 +4604,8 @@ IM2COL_KERNEL(im2col_conv1d_bf16, ushort)
       return true;
     }
 
+    #include "mps/precise_dense_kernels.inc"
+
     void gemm(DataType dtype,
               bool transpose_a,
               bool transpose_b,
@@ -5109,6 +5297,20 @@ IM2COL_KERNEL(im2col_conv1d_bf16, ushort)
              3);
     }
 
+    void mask_attention_window(DataType dtype, void* scores, const int32_t* lengths, dim_t rows,
+                                dim_t queries, dim_t keys, dim_t offset, dim_t window) {
+      StreamGuard stream_guard;
+      if (!fits_u32(rows) || queries <= 0 || keys <= 0 || offset < 0 || window <= 0)
+        throw std::invalid_argument("Invalid attention window dimensions");
+      struct Args { uint64_t rows, queries, keys, offset, window, has_lengths; };
+      const Args args{uint64_t(rows), uint64_t(queries), uint64_t(keys),
+                       uint64_t(offset), uint64_t(window), lengths ? 1u : 0u};
+      run_rows(kernel_name("attention_window", dtype), rows, 128,
+             {{scores, size_t(rows) * keys * dtype_size(dtype)},
+              {lengths ? static_cast<const void*>(lengths) : scores,
+               lengths ? size_t(rows) * sizeof(int32_t) : dtype_size(dtype)}}, &args, sizeof(args), 2);
+    }
+
     void prepare_length_mask(const int32_t* lengths,
                              dim_t batch_size,
                              dim_t num_heads,
@@ -5134,6 +5336,32 @@ IM2COL_KERNEL(im2col_conv1d_bf16, ushort)
              &args,
              sizeof(args),
              2);
+    }
+
+    void mask_merged_attention(DataType dtype, void* scores,
+                               const int32_t* self_lengths,
+                               const int32_t* memory_lengths, dim_t rows,
+                               dim_t self_size, dim_t memory_size,
+                               dim_t query_size, dim_t offset, dim_t window,
+                               dim_t right_window) {
+      StreamGuard stream_guard;
+      if (rows == 0 || self_size + memory_size == 0)
+        return;
+      const MergedMaskArgs args{uint64_t(rows),          uint64_t(self_size),
+                                uint64_t(memory_size),   uint64_t(query_size),
+                                uint64_t(offset),        uint64_t(window),
+                                uint64_t(right_window),  self_lengths ? 1u : 0u,
+                                memory_lengths ? 1u : 0u};
+      const auto total = rows * (self_size + memory_size);
+      const size_t bytes = size_t(total) * dtype_size(dtype);
+      run_1d(
+          kernel_name("merged_mask", dtype), total,
+          {{scores, bytes},
+           {self_lengths ? static_cast<const void*>(self_lengths) : scores,
+            self_lengths ? size_t(rows) * sizeof(int32_t) : bytes},
+           {memory_lengths ? static_cast<const void*>(memory_lengths) : scores,
+            memory_lengths ? size_t(rows) * sizeof(int32_t) : bytes}},
+          &args, sizeof(args), 3);
     }
 
     void unary(DataType dtype, UnaryOp op, const void* x, void* y, dim_t size) {
@@ -5630,6 +5858,19 @@ IM2COL_KERNEL(im2col_conv1d_bf16, ushort)
       run_1d(kernel_name("transpose_4d", dtype), size, {{a, bytes}, {b, bytes}}, &args, sizeof(args), 2);
     }
 
+    void timestamp_rules(DataType dtype, void* logits, const int32_t* rules,
+                          dim_t batch_size, dim_t vocabulary_size,
+                          dim_t timestamp_begin, dim_t timestamp_end, float mask_value) {
+      StreamGuard stream_guard;
+      const TimestampRulesArgs args{static_cast<uint64_t>(vocabulary_size),
+                                    static_cast<uint64_t>(timestamp_begin),
+                                    static_cast<uint64_t>(timestamp_end), mask_value};
+      run_rows(kernel_name("timestamp_rules", dtype), batch_size, 256,
+               {{logits, static_cast<size_t>(batch_size * vocabulary_size) * dtype_size(dtype)},
+                {rules, static_cast<size_t>(batch_size * 7) * sizeof(int32_t)}},
+               &args, sizeof(args), 2);
+    }
+
     void softmax(DataType dtype,
                  const void* input,
                  const int32_t* lengths,
@@ -5967,6 +6208,28 @@ IM2COL_KERNEL(im2col_conv1d_bf16, ushort)
       run_1d(kernel_name("median_filter", dtype),
              total,
              {{input, bytes}, {output, bytes}},
+             &args,
+             sizeof(args),
+             2);
+    }
+
+    void pad1d(const float* input,
+               float* output,
+               dim_t rows,
+               dim_t length,
+               dim_t left,
+               dim_t right) {
+      StreamGuard stream_guard;
+      const dim_t out_len = length + left + right;
+      const uint64_t total = static_cast<uint64_t>(rows * out_len);
+      const Pad1DArgs args{total,
+                           static_cast<uint64_t>(length),
+                           static_cast<uint64_t>(left),
+                           static_cast<uint64_t>(out_len)};
+      run_1d("pad1d_f32",
+             total,
+             {{input, static_cast<size_t>(rows * length) * sizeof(float)},
+              {output, static_cast<size_t>(total) * sizeof(float)}},
              &args,
              sizeof(args),
              2);
