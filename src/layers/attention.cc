@@ -61,6 +61,79 @@ namespace ctranslate2 {
       return positions;
     }
 
+#ifdef CT2_WITH_METAL
+    // Attention score masks on Metal run as GPU kernels. Through the CPU dispatch binding
+    // they had no fp16 case (Gemma 2's sliding window threw "AttentionWindow only
+    // supports float types") and cost a full GPU flush per call. Lengths must be
+    // Metal-resident int32 for the kernel; a CPU-resident array is copied over (the
+    // allocator does not cache, and the encoded command buffer retains the copy's
+    // MTLBuffer until it completes, so dropping the copy after encoding is safe).
+    static bool metal_lengths(const StorageView* lengths, StorageView& copy,
+                              const int32_t*& data) {
+      data = nullptr;
+      if (!lengths)
+        return true;
+      if (lengths->dtype() != DataType::INT32)
+        return false;
+      if (lengths->device() == Device::METAL) {
+        data = lengths->data<int32_t>();
+      } else {
+        copy = lengths->to(Device::METAL);
+        data = copy.data<int32_t>();
+      }
+      return true;
+    }
+
+    static bool metal_float_scores(const StorageView& scores) {
+      // CT2_NO_METAL_ATTENTION_MASK=1 restores the CPU-reference masks (fp32 only).
+      static const bool disabled = std::getenv("CT2_NO_METAL_ATTENTION_MASK") != nullptr;
+      return !disabled && scores.device() == Device::METAL
+        && (scores.dtype() == DataType::FLOAT32 || scores.dtype() == DataType::FLOAT16);
+    }
+
+    // Returns false when the GPU kernel does not apply (the caller falls back).
+    static bool metal_mask_attention_window(StorageView& scores, const StorageView* lengths,
+                                            dim_t rows, dim_t queries, dim_t keys,
+                                            dim_t offset, dim_t window) {
+      StorageView copy(DataType::INT32, Device::METAL);
+      const int32_t* lengths_data;
+      if (!metal_float_scores(scores) || !metal_lengths(lengths, copy, lengths_data))
+        return false;
+      if (scores.dtype() == DataType::FLOAT32)
+        metal::mask_attention_window(scores.data<float>(), lengths_data, rows, queries, keys,
+                                     offset, window);
+      else
+        metal::mask_attention_window(scores.data<float16_t>(), lengths_data, rows, queries,
+                                     keys, offset, window);
+      return true;
+    }
+
+    static bool metal_mask_merged_attention(StorageView& scores,
+                                            const StorageView* self_lengths,
+                                            const StorageView* memory_lengths,
+                                            dim_t rows, dim_t self_size, dim_t memory_size,
+                                            dim_t query_size, dim_t offset, dim_t window,
+                                            dim_t right_window) {
+      StorageView self_copy(DataType::INT32, Device::METAL);
+      StorageView memory_copy(DataType::INT32, Device::METAL);
+      const int32_t* self_data;
+      const int32_t* memory_data;
+      if (!metal_float_scores(scores)
+          || !metal_lengths(self_lengths, self_copy, self_data)
+          || !metal_lengths(memory_lengths, memory_copy, memory_data))
+        return false;
+      if (scores.dtype() == DataType::FLOAT32)
+        metal::mask_merged_attention(scores.data<float>(), self_data, memory_data, rows,
+                                     self_size, memory_size, query_size, offset, window,
+                                     right_window);
+      else
+        metal::mask_merged_attention(scores.data<float16_t>(), self_data, memory_data, rows,
+                                     self_size, memory_size, query_size, offset, window,
+                                     right_window);
+      return true;
+    }
+#endif
+
     static StorageView get_relative_position_bucket(bool bidirectional,
                                                     dim_t query_length,
                                                     dim_t key_length,
@@ -425,6 +498,12 @@ namespace ctranslate2 {
       }
 
       if (bidirectional_window) {
+#ifdef CT2_WITH_METAL
+        if (!metal_mask_merged_attention(
+                scores, values_lengths, nullptr, scores.size() / scores.dim(-1),
+                scores.dim(-1), 0, queries.dim(2), 0, (bidirectional_window + 1) / 2,
+                bidirectional_window / 2 + 1))
+#endif
         DEVICE_AND_FLOAT_DISPATCH(
             "BidirectionalAttentionMask", scores.device(), scores.dtype(),
             (primitives<D>::mask_merged_attention(
@@ -439,6 +518,11 @@ namespace ctranslate2 {
         alibi->apply(scores, queries_scale);
 
       if (window) {
+#ifdef CT2_WITH_METAL
+        if (!metal_mask_attention_window(scores, values_lengths,
+                                         scores.size() / scores.dim(-1), queries.dim(2),
+                                         scores.dim(-1), offset, window))
+#endif
         DEVICE_AND_FLOAT_DISPATCH(
           "AttentionWindow", scores.device(), scores.dtype(),
           (primitives<D>::mask_attention_window(scores.data<T>(),
@@ -1258,6 +1342,12 @@ namespace ctranslate2 {
       StorageView context(dtype, device);
       const ops::MatMul keys_matmul(false, true, _queries_scale);
       keys_matmul(queries_proj, merged_keys, context);
+#ifdef CT2_WITH_METAL
+      if (!metal_mask_merged_attention(context, self_lengths_mask, memory_lengths_mask, rows,
+                                       keys_proj.dim(2), memory_keys.dim(2),
+                                       queries_proj.dim(2), offset, _sliding_window,
+                                       /*right_window=*/0))
+#endif
       DEVICE_AND_FLOAT_DISPATCH(
           "MergedAttentionMask", device, dtype,
           (primitives<D>::mask_merged_attention(

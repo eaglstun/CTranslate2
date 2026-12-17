@@ -37,6 +37,36 @@ TEST_P(WindowAttentionTest, SoftcapPrecedesWindowAndCausalMask) {
   }
 }
 
+// The same case at fp16 on GPU devices. On Metal this threw "AttentionWindow only
+// supports float types" before the masks had GPU kernels (Gemma 2 sliding window).
+TEST_P(WindowAttentionTest, SoftcapWindowFloat16) {
+  const Device device = GetParam();
+  if (device == Device::CPU)
+    GTEST_SKIP() << "CPU has no fp16 attention";
+  const std::vector<float> q{3, 7, 11}, k{10, -3, 2, -9, 5}, v{1, 3, 5, 7, 9};
+  StorageView queries = StorageView({1, 1, 3, 1}, q).to(device).to_float16();
+  StorageView keys = StorageView({1, 1, 5, 1}, k).to(device).to_float16();
+  StorageView values = StorageView({1, 1, 5, 1}, v).to(device).to_float16();
+  StorageView lengths({3}, std::vector<int32_t>{3, 4, 5}, device);
+  std::vector<float> expected(3);
+  for (size_t row = 0; row < q.size(); ++row) {
+    double sum = 0, acc = 0;
+    for (size_t key = row + 1; key < row + 3; ++key) {
+      const double p = std::exp(0.5 * std::tanh(double(q[row]) * k[key] / 0.5));
+      sum += p;
+      acc += p * v[key];
+    }
+    expected[row] = acc / sum;
+  }
+  StorageView output(DataType::FLOAT16, device);
+  layers::dot_product_attention(queries, keys, values, &lengths,
+    nullptr, nullptr, nullptr, nullptr, 0, 0, 0, output,
+    nullptr, true, 1.f, true, true, 1,
+    nullptr, nullptr, false, 2, 2, 0.5f);
+  expect_storage_eq(output.to_float32().to(Device::CPU),
+                    StorageView({1, 1, 3, 1}, expected), 2e-2f);
+}
+
 INSTANTIATE_TEST_SUITE_P(CPU, WindowAttentionTest, ::testing::Values(Device::CPU));
 #ifdef CT2_WITH_CUDA
 INSTANTIATE_TEST_SUITE_P(CUDA, WindowAttentionTest, ::testing::Values(Device::CUDA));
@@ -413,6 +443,119 @@ INSTANTIATE_TEST_SUITE_P(CUDA, MergedAttentionTest,
 #endif
 #ifdef CT2_WITH_MPS
 INSTANTIATE_TEST_SUITE_P(MPS, MergedAttentionTest, ::testing::Values(Device::MPS));
+#endif
+#ifdef CT2_WITH_METAL
+INSTANTIATE_TEST_SUITE_P(METAL, MergedAttentionTest, ::testing::Values(Device::METAL));
+#endif
+
+#ifdef CT2_WITH_METAL
+#  include "ctranslate2/primitives.h"
+#  include "metal/primitives.h"
+
+// Metal attention-mask kernels vs the CPU primitives they port, over a parameter sweep.
+// Unmasked scores are left untouched, so the comparison is exact: same -inf positions,
+// same finite values (fp16 compares against the fp16-rounded input).
+namespace {
+  std::vector<float> distinct_scores(dim_t size) {
+    std::vector<float> values(size);
+    for (dim_t i = 0; i < size; ++i)
+      values[i] = float(i % 97) * 0.25f - 12.f;
+    return values;
+  }
+
+  void expect_same_mask(const StorageView& metal_result, const std::vector<float>& expected) {
+    const StorageView host = metal_result.to_float32().to(Device::CPU);
+    const float* got = host.data<float>();
+    ASSERT_EQ(dim_t(expected.size()), host.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+      if (std::isinf(expected[i]))
+        ASSERT_TRUE(std::isinf(got[i]) && got[i] < 0) << "index " << i << " should be masked";
+      else
+        ASSERT_EQ(got[i], expected[i]) << "index " << i << " should be untouched";
+    }
+  }
+}
+
+TEST(MetalAttentionMaskTest, WindowMatchesCpuPrimitive) {
+  for (const dim_t queries : {1, 3, 5})
+  for (const dim_t keys : {1, 7, 33, 130})
+  for (const dim_t offset : {0, 2, 9})
+  for (const dim_t window : {1, 2, 4, 200})
+  for (const bool with_lengths : {false, true})
+  for (const DataType dtype : {DataType::FLOAT32, DataType::FLOAT16}) {
+    SCOPED_TRACE(::testing::Message() << "queries=" << queries << " keys=" << keys
+                 << " offset=" << offset << " window=" << window
+                 << " lengths=" << with_lengths << " fp16=" << (dtype == DataType::FLOAT16));
+    const dim_t rows = 2 * queries;
+    StorageView scores = StorageView({rows, keys}, distinct_scores(rows * keys)).to(dtype);
+    std::vector<int32_t> lengths(rows);
+    for (dim_t r = 0; r < rows; ++r)
+      lengths[r] = int32_t((r * 5) % (keys + offset + 3));
+    const StorageView lengths_cpu({rows}, lengths);
+
+    std::vector<float> expected = scores.to_float32().to_vector<float>();
+    primitives<Device::CPU>::mask_attention_window(
+      expected.data(), with_lengths ? lengths.data() : nullptr, rows, queries, keys, offset,
+      window);
+
+    StorageView on_metal = scores.to(Device::METAL);
+    const StorageView lengths_metal = lengths_cpu.to(Device::METAL);
+    const int32_t* lengths_ptr = with_lengths ? lengths_metal.data<int32_t>() : nullptr;
+    if (dtype == DataType::FLOAT32)
+      metal::mask_attention_window(on_metal.data<float>(), lengths_ptr, rows, queries, keys,
+                                   offset, window);
+    else
+      metal::mask_attention_window(on_metal.data<float16_t>(), lengths_ptr, rows, queries,
+                                   keys, offset, window);
+    expect_same_mask(on_metal, expected);
+  }
+}
+
+TEST(MetalAttentionMaskTest, MergedMatchesCpuPrimitive) {
+  for (const dim_t query_size : {1, 4})
+  for (const dim_t self_size : {1, 6, 140})
+  for (const dim_t memory_size : {0, 5})
+  for (const dim_t window : {0, 2, 3})
+  for (const dim_t right_window : {0, 1, 3})
+  for (const dim_t offset : {0, 3})
+  for (const int lengths_mode : {0, 1, 2, 3})  // none, self, memory, both
+  for (const DataType dtype : {DataType::FLOAT32, DataType::FLOAT16}) {
+    SCOPED_TRACE(::testing::Message() << "q=" << query_size << " self=" << self_size
+                 << " memory=" << memory_size << " window=" << window
+                 << " right=" << right_window << " offset=" << offset
+                 << " lengths_mode=" << lengths_mode
+                 << " fp16=" << (dtype == DataType::FLOAT16));
+    const dim_t rows = 3 * query_size, depth = self_size + memory_size;
+    StorageView scores = StorageView({rows, depth}, distinct_scores(rows * depth)).to(dtype);
+    std::vector<int32_t> self_lengths(rows), memory_lengths(rows);
+    for (dim_t r = 0; r < rows; ++r) {
+      self_lengths[r] = int32_t((r * 3) % (self_size + 2));
+      memory_lengths[r] = int32_t((r * 2) % (memory_size + 2));
+    }
+    const bool use_self = lengths_mode & 1, use_memory = lengths_mode & 2;
+
+    std::vector<float> expected = scores.to_float32().to_vector<float>();
+    primitives<Device::CPU>::mask_merged_attention(
+      expected.data(), use_self ? self_lengths.data() : nullptr,
+      use_memory ? memory_lengths.data() : nullptr, rows, self_size, memory_size,
+      query_size, offset, window, right_window);
+
+    StorageView on_metal = scores.to(Device::METAL);
+    const StorageView self_metal = StorageView({rows}, self_lengths).to(Device::METAL);
+    const StorageView memory_metal = StorageView({rows}, memory_lengths).to(Device::METAL);
+    const int32_t* self_ptr = use_self ? self_metal.data<int32_t>() : nullptr;
+    const int32_t* memory_ptr = use_memory ? memory_metal.data<int32_t>() : nullptr;
+    if (dtype == DataType::FLOAT32)
+      metal::mask_merged_attention(on_metal.data<float>(), self_ptr, memory_ptr, rows,
+                                   self_size, memory_size, query_size, offset, window,
+                                   right_window);
+    else
+      metal::mask_merged_attention(on_metal.data<float16_t>(), self_ptr, memory_ptr, rows,
+                                   self_size, memory_size, query_size, offset, window,
+                                   right_window);
+    expect_same_mask(on_metal, expected);
+  }
+}
 #endif
 
 TEST(AttentionTest, EncoderWindowRecognizesPackedMemoryProjection) {
