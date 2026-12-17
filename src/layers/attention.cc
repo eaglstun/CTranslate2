@@ -812,6 +812,81 @@ namespace ctranslate2 {
 
       _linear[0](*q, fused_proj);
 
+      // Output projection, optional post layer norm and tensor-parallel reduction; shared
+      // by the in-place fused path below and the general path at the end.
+      auto finish = [&](StorageView& context) {
+        const bool fuse_post_norm = _layer_norm && !_pre_norm && !_tensor_parallel;
+        if (fuse_post_norm)
+          _linear.back().forward_with_post_layer_norm(context, queries, *_layer_norm, output);
+        else
+          _linear.back()(context, output, _layer_norm ? &queries : nullptr);
+
+        if (_tensor_parallel) {
+          Shape shape = output.shape();
+          StorageView tmp(std::move(shape), output.dtype(), output.device());
+          ops::ReduceAll ops_reduce_all(ops::ReduceAll::RED_OP::SUM);
+          ops_reduce_all(output, tmp);
+          output = std::move(tmp);
+        }
+        if (_layer_norm && !_pre_norm && !fuse_post_norm)
+          (*_layer_norm)(output, output);
+      };
+
+#ifdef CT2_WITH_METAL
+      // Encoder self-attention in place: the flash kernel reads Q/K/V straight out of the
+      // fused QKV projection [batch, seq, 3 * heads * d_head] and writes the context as
+      // [batch, seq, heads * d_head], skipping split_heads (a transpose), the Q/K/V Split
+      // copy and combine_heads (another transpose). Only the plain unmasked MHA case
+      // (Whisper's encoder): no cache, padder, mask, norms, rotary, relative or windowed
+      // terms. CT2_NO_METAL_QKV_INPLACE=1 (or disabling flash attention) restores the
+      // general path.
+      {
+        static const bool qkv_inplace_disabled =
+          std::getenv("CT2_NO_METAL_QKV_INPLACE") != nullptr
+          || std::getenv("CT2_NO_METAL_FLASH_ATTN") != nullptr
+          || std::getenv("CT2_NO_METAL_SDPA") != nullptr;
+        const dim_t seq = fused_proj.rank() == 3 ? fused_proj.dim(1) : 0;
+        if (!qkv_inplace_disabled
+            && device == Device::METAL
+            && _self_attention
+            && !cached_keys && !values_lengths && !queries_padder && !attention
+            && !position_bias
+            && _num_heads_kv == _num_heads
+            && !_merge_time_and_head_dims
+            && !_rotary_embeddings && !_q_norm && !_k_norm && !_v_norm
+            && !_relative_position_keys && !_relative_asymmetric_position_keys
+            && !_relative_position_values && !_relative_attention_bias && !_alibi
+            && _sliding_window == 0 && _attn_logit_softcapping == 0
+            && _bidirectional_window == 0
+            && _d_head == metal::flash_attention_depth()
+            && seq > 8
+            && fused_proj.dim(2) == 3 * _num_heads * _d_head
+            && (dtype == DataType::FLOAT32 || dtype == DataType::FLOAT16)) {
+          const dim_t batch = fused_proj.dim(0);
+          const dim_t hd = _num_heads * _d_head;
+          StorageView context({batch, seq, hd}, dtype, device);
+          const metal::FlashAttentionStrides strides{
+            _num_heads,
+            seq * 3 * hd, _d_head, 3 * hd,   // Q
+            seq * 3 * hd, _d_head, 3 * hd,   // K, V (base offsets hd, 2 * hd)
+            seq * hd, _d_head, hd};          // out
+          if (dtype == DataType::FLOAT32) {
+            const float* base = fused_proj.data<float>();
+            metal::flash_attention_strided(base, base + hd, base + 2 * hd,
+                                           context.data<float>(), batch * _num_heads, seq,
+                                           seq, _d_head, _queries_scale, strides);
+          } else {
+            const float16_t* base = fused_proj.data<float16_t>();
+            metal::flash_attention_strided(base, base + hd, base + 2 * hd,
+                                           context.data<float16_t>(), batch * _num_heads,
+                                           seq, seq, _d_head, _queries_scale, strides);
+          }
+          finish(context);
+          return;
+        }
+      }
+#endif
+
       dim_t beam_size = 1;
       bool interleaved_beam_layout = false;
 
@@ -1201,21 +1276,7 @@ namespace ctranslate2 {
       } else {
         combine_heads(context, _num_heads, queries_padder, beam_size);
       }
-      const bool fuse_post_norm = _layer_norm && !_pre_norm && !_tensor_parallel;
-      if (fuse_post_norm)
-        _linear.back().forward_with_post_layer_norm(context, queries, *_layer_norm, output);
-      else
-        _linear.back()(context, output, _layer_norm ? &queries : nullptr);
-
-      if (_tensor_parallel) {
-        Shape shape = output.shape();
-        StorageView tmp(std::move(shape), output.dtype(), output.device());
-        ops::ReduceAll ops_reduce_all(ops::ReduceAll::RED_OP::SUM);
-        ops_reduce_all(output, tmp);
-        output = std::move(tmp);
-      }
-      if (_layer_norm && !_pre_norm && !fuse_post_norm)
-        (*_layer_norm)(output, output);
+      finish(context);
     }
 
     // Expand a 4-D tensor [batch, heads, time, d_head] along the batch dimension

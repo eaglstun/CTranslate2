@@ -1,4 +1,6 @@
 #include "metal/primitives.h"
+
+#include <cstring>
 #include "metal/device.h"
 
 #include "ctranslate2/allocator.h"
@@ -1431,11 +1433,20 @@ namespace ctranslate2 {
       constexpr dim_t kFlashDepth = 64;
       constexpr NSUInteger kFlashRows = 64;
       constexpr NSUInteger kFlashThreads = 256;
-      struct FlashAttnArgs { uint32_t seq_q, seq_k; float scale; };
+      // Must match CT2_MPP_FA_R in kernels_mpp_msl.h (one 32-lane SIMD-group per TG).
+      constexpr NSUInteger kFlashMppRows = 8;
+      constexpr NSUInteger kFlashMppThreads = 32;
+      struct FlashAttnArgs {
+        uint32_t seq_q, seq_k;
+        float scale;
+        uint32_t heads;
+        uint64_t q_b, q_h, q_row, kv_b, kv_h, kv_row, o_b, o_h, o_row;
+      };
 
       void flash_attention_impl(const char* pipeline_name, const void* q, const void* k,
                                 const void* v, void* out, dim_t batch_heads, dim_t seq_q,
-                                dim_t seq_k, dim_t depth, float scale) {
+                                dim_t seq_k, dim_t depth, float scale,
+                                const FlashAttentionStrides& st) {
         if (depth != kFlashDepth)
           throw std::invalid_argument("metal::flash_attention: unsupported depth");
         if (batch_heads <= 0 || seq_q <= 0)
@@ -1446,9 +1457,32 @@ namespace ctranslate2 {
         const BufferRange k_buffer = buffer_and_offset(k);
         const BufferRange v_buffer = buffer_and_offset(v);
         const BufferRange out_buffer = buffer_and_offset(out);
+        if (st.heads <= 0 || batch_heads % st.heads != 0)
+          throw std::invalid_argument("metal::flash_attention: invalid head count");
+        // The kernel loads rows as 4-element vectors.
+        if ((st.q_row | st.q_b | st.q_h | st.kv_row | st.kv_b | st.kv_h) % 4 != 0)
+          throw std::invalid_argument("metal::flash_attention: strides must be multiples of 4");
         const FlashAttnArgs args{static_cast<uint32_t>(seq_q), static_cast<uint32_t>(seq_k),
-                                 scale};
-        id<MTLComputePipelineState> pso = get_pipeline(pipeline_name);
+                                 scale, static_cast<uint32_t>(st.heads),
+                                 static_cast<uint64_t>(st.q_b), static_cast<uint64_t>(st.q_h),
+                                 static_cast<uint64_t>(st.q_row),
+                                 static_cast<uint64_t>(st.kv_b), static_cast<uint64_t>(st.kv_h),
+                                 static_cast<uint64_t>(st.kv_row),
+                                 static_cast<uint64_t>(st.o_b), static_cast<uint64_t>(st.o_h),
+                                 static_cast<uint64_t>(st.o_row)};
+        // Prefer the Metal 4 (MPP matmul2d) kernel: same arguments, 8 query rows per
+        // 32-thread threadgroup. get_pipeline_mpp returns nil before macOS 26 or when the
+        // MSL 4.0 library cannot be built; CT2_NO_METAL_FLASH_MPP=1 forces the
+        // simdgroup_float8x8 kernel.
+        static const bool mpp_disabled = std::getenv("CT2_NO_METAL_FLASH_MPP") != nullptr;
+        const bool half_type = std::strstr(pipeline_name, "half") != nullptr;
+        id<MTLComputePipelineState> mpp_pso =
+          mpp_disabled ? nil
+                       : get_pipeline_mpp(half_type ? "ct2_mpp_flash_attn_half"
+                                                    : "ct2_mpp_flash_attn_float");
+        id<MTLComputePipelineState> pso = mpp_pso ? mpp_pso : get_pipeline(pipeline_name);
+        const NSUInteger rows_per_tg = mpp_pso ? kFlashMppRows : kFlashRows;
+        const NSUInteger threads = mpp_pso ? kFlashMppThreads : kFlashThreads;
         CommandScope command;
         id<MTLComputeCommandEncoder> encoder = command.compute_encoder();
         [encoder setComputePipelineState:pso];
@@ -1458,12 +1492,18 @@ namespace ctranslate2 {
         [encoder setBuffer:out_buffer.buffer offset:out_buffer.offset atIndex:3];
         [encoder setBytes:&args length:sizeof(args) atIndex:4];
         const NSUInteger row_tiles =
-          (static_cast<NSUInteger>(seq_q) + kFlashRows - 1) / kFlashRows;
+          (static_cast<NSUInteger>(seq_q) + rows_per_tg - 1) / rows_per_tg;
         [encoder dispatchThreadgroups:MTLSizeMake(row_tiles,
                                                   static_cast<NSUInteger>(batch_heads), 1)
-                threadsPerThreadgroup:MTLSizeMake(kFlashThreads, 1, 1)];
+                threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
         command.commit();
       }
+    }
+
+    bool mpp_kernels_available() {
+      return get_pipeline_mpp("ct2_mpp_flash_attn_half") != nil
+             && get_pipeline_mpp("ct2_mpp_flash_attn_float") != nil
+             && get_pipeline_mpp("ct2_mpp_gemm_s8_nt") != nil;
     }
 
     dim_t flash_attention_depth() {
@@ -1474,14 +1514,28 @@ namespace ctranslate2 {
                          dim_t batch_heads, dim_t seq_q, dim_t seq_k, dim_t depth,
                          float scale) {
       flash_attention_impl("ct2_flash_attn_float", q, k, v, out, batch_heads, seq_q, seq_k,
-                           depth, scale);
+                           depth, scale, FlashAttentionStrides::contiguous(seq_q, seq_k, depth));
+    }
+
+    void flash_attention_strided(const float* q, const float* k, const float* v, float* out,
+                                 dim_t batch_heads, dim_t seq_q, dim_t seq_k, dim_t depth,
+                                 float scale, const FlashAttentionStrides& strides) {
+      flash_attention_impl("ct2_flash_attn_float", q, k, v, out, batch_heads, seq_q, seq_k, depth, scale,
+                           strides);
     }
 
     void flash_attention(const float16_t* q, const float16_t* k, const float16_t* v,
                          float16_t* out, dim_t batch_heads, dim_t seq_q, dim_t seq_k,
                          dim_t depth, float scale) {
       flash_attention_impl("ct2_flash_attn_half", q, k, v, out, batch_heads, seq_q, seq_k,
-                           depth, scale);
+                           depth, scale, FlashAttentionStrides::contiguous(seq_q, seq_k, depth));
+    }
+
+    void flash_attention_strided(const float16_t* q, const float16_t* k, const float16_t* v, float16_t* out,
+                                 dim_t batch_heads, dim_t seq_q, dim_t seq_k, dim_t depth,
+                                 float scale, const FlashAttentionStrides& strides) {
+      flash_attention_impl("ct2_flash_attn_half", q, k, v, out, batch_heads, seq_q, seq_k, depth, scale,
+                           strides);
     }
 
     namespace {

@@ -1025,6 +1025,50 @@ VS Code's renderer was busy, so minimums are the robust read):
   passed / 0 failed.
 - Encoder vs Core ML's GPU path is now ~0.21 vs 0.175 s.
 
+**Encoder attention: MPP kernel + QKV in place (2026-12-17, branch
+`perf/metal-encoder-qkv-inplace`).** Two changes:
+1. **A Metal 4 (MPP `matmul2d`) flash attention kernel**, found by a Fable-model tuning
+   pass in the harness (`attn_bench/fa_v7.metal`). `matmul2d` takes half operands with
+   a float accumulator, which `simdgroup_matrix` cannot, so operands come straight
+   from device memory: no threadgroup memory, no barriers, 8 query rows per 32-thread
+   threadgroup, softmax in registers via MPP `reduce_rows`. Harness, 32 large-v3
+   layers: **28.8 ms** (28.74–28.81) vs 38.1 for the simdgroup kernel and 30.1 for
+   MPSGraph's fused SDPA. Its fp16 output is **bit-identical** to MPSGraph. Fable's
+   dead ends: 16/32 rows per SIMD-group, BC 16/48/64/128, 512/1024-thread groups, exp2
+   (no gain, breaks bit-equality), hand-rolled lane reductions.
+2. **Q/K/V read in place** from the fused QKV projection, with the output written
+   as `[B, S, H·D]`. That skips `split_heads`, the Q/K/V `Split` and `combine_heads`
+   per encoder layer. The kernels take per-tensor (batch, head, row) strides.
+
+The MPP kernel lives in the MSL 4.0 library (`kernels_mpp_msl.h`, macOS 26+), with the
+simdgroup kernel as fallback. **Porting gotcha:** the harness compiled at the default
+(latest) MSL version; CT2 pins 4.0, where a generic lambda's `auto&` parameter needs
+`thread`. The compile error disabled the *whole* MPP library, so the int8 MPP GEMM
+fell back too, silently, and every parity test still passed. New
+`MetalMppTest.KernelLibraryBuildsOnMacOS26` now fails on that.
+
+Same binary, M4 Max, toggled with `CT2_NO_METAL_FLASH_MPP=1` and
+`CT2_NO_METAL_QKV_INPLACE=1`. Background load: `mediaanalysisd` 180–330% CPU, Xcode
+~100%. Encode minimums over 10 reps, three alternating rounds:
+
+| `encode` min (s)  | round 1   | round 2   | round 3   |
+| ----------------- | --------- | --------- | --------- |
+| main-equivalent   | 0.207     | 0.206     | 0.216     |
+| MPP kernel only   | 0.197     | 0.198     | 0.210     |
+| QKV in place only | 0.198     | 0.201     | 0.212     |
+| **both**          | **0.189** | **0.198** | **0.204** |
+
+8 windows (`pipeline.py seq`, ABBA processes): encode sum 1.667–1.791 s → **1.511–1.613 s**
+(≈ −10%, ~−20 ms per window). Transcripts **byte-identical** in all 8 processes.
+
+- Tests: `MetalFlashAttentionTest.StridedFusedQkvMatchesContiguous` (strided output
+  bit-identical to the contiguous kernel) and `.SelfAttentionLayerMatchesCpu` (the
+  in-place layer path, fp32/fp16) are new. The fallback kernel passes all flash tests
+  under `CT2_NO_METAL_FLASH_MPP=1`. Negative controls, each caught: K/V swapped in the
+  in-place path; the MPP kernel's scale corrupted. Full suite 578 passed / 0 failed.
+- Encoder now ~0.19–0.20 s vs Core ML's GPU path at 0.175 s; the rest of the gap is
+  mostly the separate bias/residual/LayerNorm passes (~3–4 ms) and dispatch overhead.
+
 - Decoding the Core ML encoder output with CT2's Metal fp16 decoder gives identical
   text. Only the final timestamp token differs, 27.66 s vs 27.72 s, on a near-tie
   (beam score −0.1354 vs −0.1352). Encoder output vs CT2: cosine 0.99986 (GPU) /
