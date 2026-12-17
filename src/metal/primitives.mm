@@ -689,9 +689,12 @@ namespace ctranslate2 {
     namespace {
       void bias_add_impl(const char* pipeline_name,
                          const void* value, const void* bias, const void* residual,
-                         void* output, dim_t size, dim_t depth, int activation) {
+                         void* output, dim_t size, dim_t depth, int activation,
+                         dim_t inner) {
         if (size == 0)
           return;
+        if (inner <= 0)
+          throw std::invalid_argument("metal::bias_add: inner must be positive");
 
         const BufferRange value_buffer = buffer_and_offset(value);
         const BufferRange bias_buffer = buffer_and_offset(bias);
@@ -713,6 +716,8 @@ namespace ctranslate2 {
         [encoder setBytes:&depth_u length:sizeof(depth_u) atIndex:4];
         [encoder setBytes:&has_residual length:sizeof(has_residual) atIndex:5];
         [encoder setBytes:&act length:sizeof(act) atIndex:6];
+        const uint32_t inner_u = static_cast<uint32_t>(inner);
+        [encoder setBytes:&inner_u length:sizeof(inner_u) atIndex:7];
 
         NSUInteger tg = pso.maxTotalThreadsPerThreadgroup;
         if (tg > (NSUInteger)size) tg = size;
@@ -723,13 +728,67 @@ namespace ctranslate2 {
     }
 
     void bias_add(const float* value, const float* bias, const float* residual,
-                  float* output, dim_t size, dim_t depth, int activation) {
-      bias_add_impl("ct2_bias_add_float", value, bias, residual, output, size, depth, activation);
+                  float* output, dim_t size, dim_t depth, int activation, dim_t inner) {
+      bias_add_impl("ct2_bias_add_float", value, bias, residual, output, size, depth, activation,
+                    inner);
     }
 
     void bias_add(const float16_t* value, const float16_t* bias, const float16_t* residual,
-                  float16_t* output, dim_t size, dim_t depth, int activation) {
-      bias_add_impl("ct2_bias_add_half", value, bias, residual, output, size, depth, activation);
+                  float16_t* output, dim_t size, dim_t depth, int activation, dim_t inner) {
+      bias_add_impl("ct2_bias_add_half", value, bias, residual, output, size, depth, activation,
+                    inner);
+    }
+
+    namespace {
+      // Must match CT2Im2colArgs in kernels_msl.h.
+      struct Im2colArgs {
+        uint32_t in_channels, input_length, output_length, kernel_size;
+        int32_t stride, padding, dilation;
+        uint64_t total;
+      };
+
+      void im2col_impl(const char* pipeline_name, const void* input, void* col, dim_t batch,
+                       dim_t in_channels, dim_t input_length, dim_t output_length,
+                       dim_t kernel_size, dim_t stride, dim_t padding, dim_t dilation) {
+        const uint64_t total = static_cast<uint64_t>(batch) * output_length * in_channels
+                               * kernel_size;
+        if (total == 0)
+          return;
+        const BufferRange in_buffer = buffer_and_offset(input);
+        const BufferRange col_buffer = buffer_and_offset(col);
+        const Im2colArgs args{static_cast<uint32_t>(in_channels),
+                              static_cast<uint32_t>(input_length),
+                              static_cast<uint32_t>(output_length),
+                              static_cast<uint32_t>(kernel_size),
+                              static_cast<int32_t>(stride), static_cast<int32_t>(padding),
+                              static_cast<int32_t>(dilation), total};
+        id<MTLComputePipelineState> pso = get_pipeline(pipeline_name);
+        CommandScope command;
+        id<MTLComputeCommandEncoder> encoder = command.compute_encoder();
+        [encoder setComputePipelineState:pso];
+        [encoder setBuffer:in_buffer.buffer offset:in_buffer.offset atIndex:0];
+        [encoder setBuffer:col_buffer.buffer offset:col_buffer.offset atIndex:1];
+        [encoder setBytes:&args length:sizeof(args) atIndex:2];
+        NSUInteger tg = pso.maxTotalThreadsPerThreadgroup;
+        if (tg > total) tg = static_cast<NSUInteger>(total);
+        [encoder dispatchThreads:MTLSizeMake(static_cast<NSUInteger>(total), 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+        command.commit();
+      }
+    }
+
+    void im2col_transposed(const float* input, float* col, dim_t batch, dim_t in_channels,
+                           dim_t input_length, dim_t output_length, dim_t kernel_size,
+                           dim_t stride, dim_t padding, dim_t dilation) {
+      im2col_impl("ct2_im2col_float", input, col, batch, in_channels, input_length,
+                  output_length, kernel_size, stride, padding, dilation);
+    }
+
+    void im2col_transposed(const float16_t* input, float16_t* col, dim_t batch,
+                           dim_t in_channels, dim_t input_length, dim_t output_length,
+                           dim_t kernel_size, dim_t stride, dim_t padding, dim_t dilation) {
+      im2col_impl("ct2_im2col_half", input, col, batch, in_channels, input_length,
+                  output_length, kernel_size, stride, padding, dilation);
     }
 
     namespace {
