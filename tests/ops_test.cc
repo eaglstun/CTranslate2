@@ -1749,6 +1749,52 @@ static const StorageView conv_weight({4, 2, 2}, std::vector<float>{
 static const StorageView conv_bias({4}, std::vector<float>{
     0.4631361, -0.1047785, 0.1047658, -0.3157263});
 
+// Conv1D on a GPU device in fp32 and fp16 vs the CPU fp32 reference, across stride,
+// padding, dilation, bias, activation and batch size (the OpDeviceFPTest Metal instance
+// is fp32-only, and Whisper's conv stem runs fp16).
+TEST_P(OpDeviceTest, Conv1DMatchesCpuReference) {
+  const Device device = GetParam();
+  if (device == Device::CPU)
+    GTEST_SKIP() << "reference device";
+  uint32_t state = 3;
+  auto fill = [&state](dim_t n) {
+    std::vector<float> x(n);
+    for (auto& e : x) {
+      state = state * 1664525u + 1013904223u;
+      e = static_cast<float>(state >> 8) / static_cast<float>(1u << 23) - 1.f;
+    }
+    return x;
+  };
+  const ops::ActivationType gelu = ops::ActivationType::GELU;
+  const dim_t cin = 6, cout = 10, length = 37, ksize = 3;
+  for (const dim_t batch : {1, 2})
+  for (const dim_t stride : {1, 2})
+  for (const dim_t padding : {0, 1})
+  for (const dim_t dilation : {1, 2})
+  for (const bool with_bias : {false, true})
+  for (const bool with_gelu : {false, true})
+  for (const DataType dtype : {DataType::FLOAT32, DataType::FLOAT16}) {
+    SCOPED_TRACE(::testing::Message() << "batch=" << batch << " stride=" << stride
+                 << " padding=" << padding << " dilation=" << dilation << " bias=" << with_bias
+                 << " gelu=" << with_gelu << " fp16=" << (dtype == DataType::FLOAT16));
+    // Round to the tested type first so the reference sees the same inputs.
+    const StorageView x = StorageView({batch, cin, length}, fill(batch * cin * length)).to(dtype).to_float32();
+    const StorageView w = StorageView({cout, cin, ksize}, fill(cout * cin * ksize)).to(dtype).to_float32();
+    const StorageView b = StorageView({cout}, fill(cout)).to(dtype).to_float32();
+    const ops::Conv1D conv(stride, padding, dilation, 1, with_gelu ? &gelu : nullptr);
+    StorageView expected;
+    if (with_bias) conv(x, w, b, expected); else conv(x, w, expected);
+    StorageView out(dtype, device);
+    if (with_bias)
+      conv(x.to(dtype).to(device), w.to(dtype).to(device), b.to(dtype).to(device), out);
+    else
+      conv(x.to(dtype).to(device), w.to(dtype).to(device), out);
+    ASSERT_EQ(out.shape(), expected.shape());
+    expect_storage_eq(out.to_float32().to(Device::CPU), expected,
+                      dtype == DataType::FLOAT16 ? 1e-2f : 1e-4f);
+  }
+}
+
 TEST_P(OpDeviceFPTest, Conv1D) {
   const Device device = GetParam().device;
   const DataType dtype = GetParam().dtype;

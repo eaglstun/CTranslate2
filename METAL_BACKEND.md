@@ -564,6 +564,9 @@ buffer** that is committed without waiting.
   ops run faster in separate buffers; with the rule they get one buffer each.
 - **In-flight bound:** the queue's own 64-buffer limit. Upstream's limit of 8 measured
   slower here and saved no memory (`CT2_METAL_CB_MAX_INFLIGHT` overrides).
+- `CT2_NO_METAL_CONV1D=1` restores the CPU-reference Conv1D (fp16 upcast to fp32
+  behind a flush); the default since 2026-12-16 is im2col + MPS GEMM on the GPU for
+  `groups == 1`. `BiasAdd` on Metal now handles any axis on the GPU.
 - `CT2_NO_METAL_FLASH_ATTN=1` disables the many-query fused attention
   (`metal::flash_attention`, unmasked attention with > 8 queries per head and depth
   64, e.g. the Whisper encoder; since 2026-12-16).
@@ -613,7 +616,8 @@ diagnosis are in `METAL_BENCHMARKS.md` and `docs/metal/plan-cb-batching.md`.
 | Decode attention: q·K^T → softmax → ·V (float32 and float16)               | **GPU** — fused SDPA kernel at q_len ≤ 8 (split-K for few rows × many keys; `CT2_NO_METAL_SDPA_SPLIT=1` disables; logit softcap and causal/absolute window since 2026-12-16, so Gemma 2 decodes fused), else MPS GEMM + softmax  |
 | Decoder KV-cache append (fused-SDPA shapes)                                | **GPU** — capacity-strided in-place K/V append; geometric grow at capacity boundaries (`CT2_NO_METAL_KV_CACHE=1` disables)                  |
 | One-token QKV post-processing (fused-SDPA shapes)                          | **GPU** — fused Split + Q/K RoPE + capacity-cache append/grow (`CT2_NO_METAL_QKV_FUSION=1` disables)                                        |
-| Everything else (general-axis LayerNorm/BiasAdd, conv, int Mul, …)         | CPU reference over unified memory; selected fp16 callers such as Conv1D use explicit float32 compatibility islands                          |
+| Conv1D, `groups == 1`, float32/float16 (since 2026-12-16)                  | **GPU** — im2col kernel + MPS GEMM + any-axis fused bias/activation (`CT2_NO_METAL_CONV1D=1` restores the CPU reference)                  |
+| Everything else (general-axis LayerNorm, grouped/quantized conv, int Mul, …) | CPU reference over unified memory; selected fp16 callers use explicit float32 compatibility islands                                        |
 | fp16 for ungraduated ops                                                   | Architecture-dependent — native half kernel or explicit fp16→fp32→fp16 island required; Qwen and Whisper full-model paths are proven        |
 | bf16 compute                                                               | Not yet                                                                                                                                     |
 
@@ -663,10 +667,11 @@ Still worth evaluating after a profile:
 
 ### Deferred / out of scope for now
 
-- Flash-attention (Metal equivalent of the CUDA flash-attn path)
-- `Conv1D` (CUDA path uses cuDNN; used by Whisper / Wav2Vec2 encoder stems — but the M17
-  profile put the whole Whisper encoder at ~3% of a transcribe run, so a GPU Conv1D is
-  low-value there)
+- ~~Flash-attention~~ — done 2026-12-16 for unmasked many-query attention
+  (`metal::flash_attention`, Whisper encoder); masked/causal prefill is still unfused.
+- ~~`Conv1D`~~ — done 2026-12-16 for `groups == 1` (im2col + MPS GEMM). The old note
+  here said the Whisper encoder was ~3% of a run; re-measured 2026-12-16 at ~11%, and
+  the CPU-reference conv alone was ~16 ms per encode. Grouped/quantized conv remain CPU.
 - AWQ int4 GEMM
 - Native bf16 implementation (scope hardware/OS support first; ranked backlog item 6)
 - NCCL / tensor parallelism (multi-GPU)

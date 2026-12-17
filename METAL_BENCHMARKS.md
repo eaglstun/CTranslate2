@@ -999,6 +999,32 @@ toggled with the kill switch, M4 Max, quiet machine:
   still ~50 ms behind Core ML's GPU path (0.226 vs 0.175 s), mostly outside attention
   (`Gemm` was 38% of the 2026-12-16 profile).
 
+**Conv1D on the GPU (2026-12-16, branch `perf/metal-conv1d`).** A re-profile of `main`
+after #19 (12 encodes, profiling build) put `Gemm` at 48.6% GPU-inclusive and attention
+at 11.6%. The wall-clock profile showed `Conv1D` at ~16 ms per encode (197 ms / 12):
+Metal ran the CPU reference, converting input, the full weight tensor and bias to
+fp32 on every call behind a full GPU flush. Now, for `groups == 1`: a GPU im2col
+kernel into the CPU path's transposed layout, one MPS GEMM per batch item, and the
+fused bias + activation, with `BiasAdd` on Metal generalized to any axis (bias index
+`(i / inner) % depth`). Same binary, toggled with `CT2_NO_METAL_CONV1D=1`, Whisper
+large-v3 fp16, three alternating process pairs × 10 encodes (after 2 warm-ups;
+VS Code's renderer was busy, so minimums are the robust read):
+
+| `encode`         | old (CPU reference)     | new (GPU)               |
+| ---------------- | ----------------------- | ----------------------- |
+| min, per process | 0.225 / 0.226 / 0.227 s | **0.209 / 0.209 / 0.210 s** |
+| median, quiet runs | 0.2285 s              | **0.215 s**             |
+
+- **−16 ms per encode (−7%)**, as the profile predicted. 8-window transcripts
+  byte-identical in all 8 processes; 123 tokens on the 30 s clip.
+- Tests: the existing Metal fp32 Conv1D suite (bias, no bias, padding, stride, dilation,
+  GELU, long output, groups → CPU path) and `BiasAddAxisGELU` now run the GPU path; new
+  `OpDeviceTest.Conv1DMatchesCpuReference` sweeps batch × stride × padding × dilation
+  × bias × GELU in fp32 and fp16 against CPU. Negative controls (im2col position off by
+  one; bias indexed along the last axis) each fail the existing suite. Full suite 575
+  passed / 0 failed.
+- Encoder vs Core ML's GPU path is now ~0.21 vs 0.175 s.
+
 - Decoding the Core ML encoder output with CT2's Metal fp16 decoder gives identical
   text. Only the final timestamp token differs, 27.66 s vs 27.72 s, on a near-tie
   (beam score −0.1354 vs −0.1352). Encoder output vs CT2: cosine 0.99986 (GPU) /

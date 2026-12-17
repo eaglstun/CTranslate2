@@ -1120,11 +1120,14 @@ inline float ct2_apply_activation(float v, int act) {
   }
 }
 
+// bias is indexed (gid / inner) % depth: inner = 1 is the last-axis case, inner = the
+// product of the dims after the bias axis otherwise (e.g. Conv1D's [batch, C, L] output
+// with a per-channel bias: inner = L).
 template <typename T>
 inline void ct2_bias_add_impl(device const T* value, device const T* bias,
                               device const T* residual, device T* output,
-                              uint depth, uint has_residual, int act, uint gid) {
-  float v = (float)value[gid] + (float)bias[gid % depth];
+                              uint depth, uint has_residual, int act, uint inner, uint gid) {
+  float v = (float)value[gid] + (float)bias[(gid / inner) % depth];
   if (has_residual != 0u)
     v += (float)residual[gid];
   output[gid] = (T)ct2_apply_activation(v, act);
@@ -1137,8 +1140,9 @@ kernel void ct2_bias_add_float(device const float* value    [[buffer(0)]],
                                constant uint& depth          [[buffer(4)]],
                                constant uint& has_residual   [[buffer(5)]],
                                constant int& act             [[buffer(6)]],
+                               constant uint& inner          [[buffer(7)]],
                                uint gid [[thread_position_in_grid]]) {
-  ct2_bias_add_impl<float>(value, bias, residual, output, depth, has_residual, act, gid);
+  ct2_bias_add_impl<float>(value, bias, residual, output, depth, has_residual, act, inner, gid);
 }
 
 kernel void ct2_bias_add_half(device const half* value    [[buffer(0)]],
@@ -1148,8 +1152,9 @@ kernel void ct2_bias_add_half(device const half* value    [[buffer(0)]],
                               constant uint& depth          [[buffer(4)]],
                               constant uint& has_residual   [[buffer(5)]],
                               constant int& act             [[buffer(6)]],
+                              constant uint& inner          [[buffer(7)]],
                               uint gid [[thread_position_in_grid]]) {
-  ct2_bias_add_impl<half>(value, bias, residual, output, depth, has_residual, act, gid);
+  ct2_bias_add_impl<half>(value, bias, residual, output, depth, has_residual, act, inner, gid);
 }
 
 // ---- Standalone activation ----  out[i] = act(in[i]).  `act` matches ActivationType.
@@ -2153,6 +2158,46 @@ kernel void NAME(device const T* q [[buffer(0)]], device const T* k [[buffer(1)]
 }
 CT2_FA_KERNEL(ct2_flash_attn_float, float)
 CT2_FA_KERNEL(ct2_flash_attn_half, half)
+
+// ---- Conv1D im2col (transposed) ----  GPU port of Conv1D::im2col_transposed for
+// groups == 1: col[b][t][ci * K + k] = in[b][ci][t * stride + k * dilation - padding],
+// zero outside [0, input_length). One thread per output element; the GEMM that follows
+// computes out[b] = W[C_out, C_in * K] x col[b]^T.
+struct CT2Im2colArgs {
+  uint in_channels, input_length, output_length, kernel_size;
+  int stride, padding, dilation;
+  ulong total;
+};
+
+template <typename T>
+inline void ct2_im2col_impl(device const T* in, device T* col, constant CT2Im2colArgs& a,
+                            ulong gid) {
+  if (gid >= a.total)
+    return;
+  const uint k = gid % a.kernel_size;
+  ulong rest = gid / a.kernel_size;
+  const uint ci = rest % a.in_channels;
+  rest /= a.in_channels;
+  const uint t = rest % a.output_length;
+  const ulong b = rest / a.output_length;
+  const int pos = int(t) * a.stride + int(k) * a.dilation - a.padding;
+  col[gid] = (pos >= 0 && pos < int(a.input_length))
+    ? in[(b * a.in_channels + ci) * a.input_length + uint(pos)] : T(0);
+}
+
+kernel void ct2_im2col_float(device const float* in        [[buffer(0)]],
+                             device float* col             [[buffer(1)]],
+                             constant CT2Im2colArgs& a     [[buffer(2)]],
+                             uint gid [[thread_position_in_grid]]) {
+  ct2_im2col_impl<float>(in, col, a, gid);
+}
+
+kernel void ct2_im2col_half(device const half* in          [[buffer(0)]],
+                            device half* col               [[buffer(1)]],
+                            constant CT2Im2colArgs& a      [[buffer(2)]],
+                            uint gid [[thread_position_in_grid]]) {
+  ct2_im2col_impl<half>(in, col, a, gid);
+}
 )MSL";
     }
 

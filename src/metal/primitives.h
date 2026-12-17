@@ -157,10 +157,12 @@ namespace ctranslate2 {
     // output[i] = activation(value[i] + bias[i % depth] + (residual ? residual[i] : 0)).
     // `activation` matches the ActivationType enum; pass a negative value for none.
     // float32 and float16.
+    // bias_add indexes bias[(i / inner) % depth]: inner = 1 adds along the last axis,
+    // inner = product of the trailing dims adds along an earlier axis (default 1).
     void bias_add(const float* value, const float* bias, const float* residual,
-                  float* output, dim_t size, dim_t depth, int activation);
+                  float* output, dim_t size, dim_t depth, int activation, dim_t inner = 1);
     void bias_add(const float16_t* value, const float16_t* bias, const float16_t* residual,
-                  float16_t* output, dim_t size, dim_t depth, int activation);
+                  float16_t* output, dim_t size, dim_t depth, int activation, dim_t inner = 1);
 
     // Standalone unary activation over `size` elements: output[i] = activation(input[i]).
     // `activation` matches the ActivationType enum. float32 and float16.
@@ -277,6 +279,15 @@ namespace ctranslate2 {
     void flash_attention(const float16_t* q, const float16_t* k, const float16_t* v,
                          float16_t* out, dim_t batch_heads, dim_t seq_q, dim_t seq_k,
                          dim_t depth, float scale);
+
+    // Conv1D im2col for groups == 1 (GPU port of Conv1D::im2col_transposed):
+    // col is [batch, output_length, in_channels * kernel_size].
+    void im2col_transposed(const float* input, float* col, dim_t batch, dim_t in_channels,
+                           dim_t input_length, dim_t output_length, dim_t kernel_size,
+                           dim_t stride, dim_t padding, dim_t dilation);
+    void im2col_transposed(const float16_t* input, float16_t* col, dim_t batch,
+                           dim_t in_channels, dim_t input_length, dim_t output_length,
+                           dim_t kernel_size, dim_t stride, dim_t padding, dim_t dilation);
 
     // In-place attention score masks, GPU ports of primitives<CPU>::mask_attention_window
     // and ::mask_merged_attention with the same arguments. Length arrays, when given, must
