@@ -288,6 +288,7 @@ class ModelLoader(abc.ABC):
     def __call__(self, model, tokenizer):
         spec = self.get_model_spec(model)
         self.set_config(spec.config, model, tokenizer)
+        spec.config.add_attribute("loader", type(self).__name__)
 
         tokens = self.get_vocabulary(model, tokenizer)
         self.set_vocabulary(spec, tokens)
@@ -2270,8 +2271,29 @@ class Gemma2Loader(ModelLoader):
         # Queries are scaled by query_pre_attn_scalar, which differs from head_dim
         # in Gemma 2 27B.
         queries_scale = np.float32(model.config.query_pre_attn_scalar**-0.5)
-        for layer_spec in spec.decoder.layer:
+        window = getattr(model.config, "sliding_window", None) or 0
+        layer_types = getattr(model.config, "layer_types", None)
+        if layer_types is None:
+            layer_types = [
+                "sliding_attention" if i % 2 == 0 else "full_attention"
+                for i in range(num_layers)
+            ]
+        if len(layer_types) != num_layers or any(
+            kind not in ("sliding_attention", "full_attention") for kind in layer_types
+        ):
+            raise ValueError("Unsupported Gemma 2 attention layer schedule")
+        softcap = getattr(model.config, "attn_logit_softcapping", None)
+        for layer_spec, kind in zip(spec.decoder.layer, layer_types):
             layer_spec.self_attention.queries_scale = queries_scale
+            layer_spec.self_attention.sliding_window = np.int32(
+                window if kind == "sliding_attention" else 0
+            )
+            # Keep absolute cache positions for mixed local/global layers.
+            layer_spec.self_attention.absolute_window = (
+                kind == "sliding_attention" and window > 0
+            )
+            if softcap is not None and softcap > 0:
+                layer_spec.self_attention.attn_logit_softcapping = np.float32(softcap)
 
         self.set_decoder(spec.decoder, model.model)
         self.set_linear(spec.decoder.projection, model.lm_head)
@@ -2361,6 +2383,15 @@ class LlamaLoader(ModelLoader):
             model.config, 10_000
         )
 
+        # Llama 3 RoPE scaling needs the pre-extension context length, which
+        # Transformers keeps inside rope_scaling.
+        rope_scaling = getattr(model.config, "rope_scaling", None)
+        original_max_position_embeddings = 0
+        if rotary_scaling_type == attention_spec.RotaryScalingType.Llama3:
+            original_max_position_embeddings = rope_scaling[
+                "original_max_position_embeddings"
+            ]
+
         quantization_config = getattr(model.config, "quantization_config", None)
         if quantization_config:
             quant_type = None
@@ -2394,6 +2425,7 @@ class LlamaLoader(ModelLoader):
             rotary_scaling_type=rotary_scaling_type,
             rotary_scaling_factor=rotary_scaling_factor,
             rotary_base=rope_theta,
+            original_max_position_embeddings=original_max_position_embeddings,
             num_heads_kv=num_heads_kv,
             quant_type=quant_type,
             quant_group_size=quant_group_size,
@@ -2404,7 +2436,6 @@ class LlamaLoader(ModelLoader):
         self.set_linear(spec.decoder.projection, model.lm_head)
 
         # set extra RoPE parameters for Llama-3.1
-        rope_scaling = getattr(model.config, "rope_scaling", None)
         if rotary_scaling_type == attention_spec.RotaryScalingType.Llama3:
             for layer in spec.decoder.layer:
                 layer.self_attention.rotary_low_freq_factor = rope_scaling[
@@ -2591,7 +2622,6 @@ class Gemma3Loader(ModelLoader):
             rotary_base=rope_local_base_freq,  # Default to local base freq
             num_heads_kv=num_heads_kv,
             head_dim=head_dim,
-            sliding_window=sliding_window,  # Default to local sliding window
             pre_post_layer_norm=True,
             quant_type=quant_type,
             quant_group_size=quant_group_size,
@@ -2627,6 +2657,7 @@ class Gemma3Loader(ModelLoader):
                 layer.self_attention.sliding_window = np.dtype("int32").type(
                     sliding_window
                 )
+                layer.self_attention.absolute_window = sliding_window > 0
 
         text_model = getattr(model.model, "language_model", model.model)
         self.set_decoder(spec.decoder, text_model, quant_type)
@@ -4660,6 +4691,9 @@ class T5GemmaLoader(ModelLoader):
                 qkv_split_layers[2], layer.self_attn.v_proj, quant_type=quant_type
             )
             utils.fuse_linear(layer_spec.self_attention.linear[0], qkv_split_layers)
+            softcap = getattr(encoder_config, "attn_logit_softcapping", None)
+            if softcap:
+                layer_spec.self_attention.attn_logit_softcapping = np.float32(softcap)
             self.set_linear(
                 layer_spec.self_attention.linear[1],
                 layer.self_attn.o_proj,
@@ -4722,6 +4756,9 @@ class T5GemmaLoader(ModelLoader):
                 qkv_split_layers[2], layer.self_attn.v_proj, quant_type=quant_type
             )
             utils.fuse_linear(layer_spec.self_attention.linear[0], qkv_split_layers)
+            softcap = getattr(decoder_config, "attn_logit_softcapping", None)
+            if softcap:
+                layer_spec.self_attention.attn_logit_softcapping = np.float32(softcap)
             self.set_linear(
                 layer_spec.self_attention.linear[1],
                 layer.self_attn.o_proj,
@@ -4738,6 +4775,10 @@ class T5GemmaLoader(ModelLoader):
                 layer_spec.external_post_encoder_attention_layer_norm,
                 layer.post_cross_attn_layernorm,
             )
+
+            softcap = getattr(decoder_config, "attn_logit_softcapping", None)
+            if softcap:
+                layer_spec.attention.attn_logit_softcapping = np.float32(softcap)
 
             # Cross-attention Q projection
             self.set_linear(

@@ -195,6 +195,10 @@ set(SOURCES
   src/ops/moe_topk_cpu.cc
   src/ops/snake.cc
   src/ops/snake_cpu.cc
+  src/ops/pad.cc
+  src/ops/pad_cpu.cc
+  src/ops/lstm_cell.cc
+  src/ops/lstm_cell_cpu.cc
   src/ops/conv1d_cpu.cc
   src/ops/cos.cc
   src/ops/dequantize.cc
@@ -238,6 +242,8 @@ set(SOURCES
   src/ops/tanh.cc
   src/ops/tile.cc
   src/ops/tile_cpu.cc
+  src/ops/timestamp_rules.cc
+  src/ops/timestamp_rules_cpu.cc
   src/ops/topk.cc
   src/ops/topk_cpu.cc
   src/ops/topp_mask.cc
@@ -272,6 +278,8 @@ set(CUDA_SOURCES
   src/ops/dequantize_fp8_gpu.cu
   src/ops/moe_topk_gpu.cu
   src/ops/snake_gpu.cu
+  src/ops/lstm_cell_gpu.cu
+  src/ops/pad_gpu.cu
   src/cuda/allocator.cc
   src/cuda/primitives.cu
   src/cuda/random.cu
@@ -286,6 +294,7 @@ set(CUDA_SOURCES
   src/ops/drama/fish_dac_gpu.cu
   src/ops/flash_attention_gpu.cu
   src/ops/gather_gpu.cu
+  src/ops/gemm_gpu.cu
   src/ops/gumbel_max_gpu.cu
   src/ops/layer_norm_gpu.cu
   src/ops/mean_gpu.cu
@@ -295,6 +304,7 @@ set(CUDA_SOURCES
   src/ops/rotary_gpu.cu
   src/ops/softmax_gpu.cu
   src/ops/tile_gpu.cu
+  src/ops/timestamp_rules_gpu.cu
   src/ops/topk_gpu.cu
   src/ops/topp_mask_gpu.cu
   src/ops/quantize_gpu.cu
@@ -837,6 +847,7 @@ elseif(WITH_HIP)
     src/ops/rotary_cpu.cc
     src/ops/softmax_cpu.cc
     src/ops/tile_cpu.cc
+    src/ops/timestamp_rules_cpu.cc
     src/ops/topk_cpu.cc
     src/ops/topp_mask_cpu.cc
     src/ops/nccl_ops_cpu.cc
@@ -899,6 +910,7 @@ if(WITH_MPS)
     src/ops/layer_norm_mps.mm
     src/ops/mean_mps.mm
     src/ops/median_filter_mps.mm
+    src/ops/pad_mps.mm
     src/ops/multinomial_mps.mm
     src/ops/quantize_mps.mm
     src/ops/rms_norm_mps.mm
@@ -907,6 +919,7 @@ if(WITH_MPS)
     src/ops/softmax_mps.cc
     src/ops/split_mps.mm
     src/ops/tile_mps.mm
+    src/ops/timestamp_rules_mps.mm
     src/ops/topk_mps.mm
     src/ops/topp_mask_mps.mm
   )
