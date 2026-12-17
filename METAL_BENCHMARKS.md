@@ -959,6 +959,46 @@ Gemma 2), ABBA, 4 processes × 3 reps, 128 greedy tokens, 21-token prompt:
 - Whisper large-v3 regression: 8-window transcripts byte-identical; decode sum
   11.67–11.73 s (previous range 11.5–12.1 s). Full suite 572 passed / 0 failed.
 
+**Many-query fused attention for the Whisper encoder (2026-12-16, branch
+`perf/metal-flash-attention-encoder`).** New `metal::flash_attention`
+(FlashAttention-2 forward, `ct2_flash_attn_*` in `kernels_msl.h`), routed from
+`dot_product_attention` for unmasked attention with more than 8 queries per head and
+head depth 64 (no lengths, cache, softcap, window or relative terms).
+`CT2_NO_METAL_FLASH_ATTN=1` restores the unfused path. It was developed in the
+standalone harness (`attn_bench`, `fa*.metal`), 32 large-v3 layers, fp16, n=10:
+
+| Kernel version                                        | ms / 32 layers | note |
+| ----------------------------------------------------- | -------------- | ---- |
+| v1: 32-row tiles, scalar half staging                 | 76.4           | correct first try (cos 1.0000000 vs MPSGraph) |
+| v2: independent score accumulators                    | 81.7           | slower; dropped |
+| v3: half4 staging, 64-row tiles (8 SIMD-groups)       | 41.0           | ablation: staging was the cost in v1 |
+| v4: K stored pre-transposed                           | 41.1           | no gain; transposed loads are free |
+| v5: 16 rows per SIMD-group                            | 474            | register spill; dropped |
+| **v6: v3 + skip the rescale when no row max moved**   | **38.1–38.3**  | shipped |
+| MPSGraph `scaledDotProductAttention` (ceiling)        | 30.2           | |
+
+**In CT2 the gain is smaller than the harness suggested.** The harness's "CT2 pattern"
+used `MPSMatrixSoftMax`, which is slower than CT2's own softmax kernel. CT2's real
+unfused attention after #16 costs about 45–48 ms per encode, not 68 ms. Same binary,
+toggled with the kill switch, M4 Max, quiet machine:
+
+| Whisper large-v3 fp16                                      | old            | new            |
+| ---------------------------------------------------------- | -------------- | -------------- |
+| `encode`, 6 reps (`CT2_METAL_STATS`)                        | 0.233–0.235 s  | **0.224–0.227 s** |
+| GPU busy per encode                                         | ~205 ms        | ~199 ms        |
+| ops per encode                                              | 582            | 518 (−2 per layer) |
+| 8-window encode sum (4 processes × 2 rounds, ABBA)          | 1.867–1.873 s  | **1.801–1.809 s** (−3.5%) |
+| 8-window transcripts                                        | reference      | **byte-identical** |
+
+- Tests: `MetalFlashAttentionTest.MatchesReference` (kernel vs a double reference:
+  ragged 9/64/65/130 queries × 1/31/33/200 keys, two input spreads so the running max
+  moves, fp32/fp16) and `.DotProductAttentionMatchesCpu` (the routing). Negative
+  controls, each caught by both: rescale never applied, key tail not masked, no 1/l
+  normalization. Full suite 574 passed / 0 failed.
+- Remaining headroom to MPSGraph is about 8 ms per encode. The encoder as a whole is
+  still ~50 ms behind Core ML's GPU path (0.226 vs 0.175 s), mostly outside attention
+  (`Gemm` was 38% of the 2026-12-16 profile).
+
 - Decoding the Core ML encoder output with CT2's Metal fp16 decoder gives identical
   text. Only the final timestamp token differs, 27.66 s vs 27.72 s, on a near-tie
   (beam score −0.1354 vs −0.1352). Encoder output vs CT2: cosine 0.99986 (GPU) /

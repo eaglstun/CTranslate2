@@ -564,6 +564,9 @@ buffer** that is committed without waiting.
   ops run faster in separate buffers; with the rule they get one buffer each.
 - **In-flight bound:** the queue's own 64-buffer limit. Upstream's limit of 8 measured
   slower here and saved no memory (`CT2_METAL_CB_MAX_INFLIGHT` overrides).
+- `CT2_NO_METAL_FLASH_ATTN=1` disables the many-query fused attention
+  (`metal::flash_attention`, unmasked attention with > 8 queries per head and depth
+  64, e.g. the Whisper encoder; since 2026-12-16).
 - `CT2_NO_METAL_ATTENTION_MASK=1` restores the CPU-reference attention score masks
   (sliding window, bidirectional, merged), fp32 only; the default since 2026-12-16 is
   the GPU kernels in `kernels_msl.h`.

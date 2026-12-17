@@ -359,6 +359,48 @@ namespace ctranslate2 {
                       depth, queries_scale, attn_logit_softcapping, window, offset);
         return;
       }
+
+      // Many-query fused attention: the unmasked encoder regime (Whisper's 1500 x 1500
+      // self-attention, unpadded translation encoders), where the unfused path below
+      // writes and re-reads a [batch, heads, q, k] score tensor. Same exclusions as the
+      // decode kernel plus: no lengths mask (so causal prefill stays on the reference
+      // path), contiguous K/V without a capacity cache, and the kernel's fixed depth.
+      // CT2_NO_METAL_FLASH_ATTN forces the unfused reference path.
+      static const bool metal_flash_disabled =
+        std::getenv("CT2_NO_METAL_FLASH_ATTN") != nullptr;
+      if (queries.device() == Device::METAL && !metal_flash_disabled && !metal_sdpa_disabled
+          && !values_lengths
+          && !window && !attn_logit_softcapping && !bidirectional_window
+          && !interleaved_queries
+          && logical_key_length == 0 && kv_stride == 0
+          && queries.rank() == 4 && keys.rank() == 4
+          && queries.dim(2) > 8
+          && queries.dim(3) == metal::flash_attention_depth()
+          && queries.dim(0) == keys.dim(0)
+          && queries.dim(1) == keys.dim(1)
+          && queries.dim(3) == keys.dim(3)
+          && keys.dim(2) > 0
+          && values.shape() == keys.shape()
+          && (queries.dtype() == DataType::FLOAT32 || queries.dtype() == DataType::FLOAT16)
+          && keys.dtype() == queries.dtype()
+          && values.dtype() == queries.dtype()
+          && !relative_position_keys && !relative_asymmetric_position_keys
+          && !relative_position_values && !relative_attention_bias
+          && !alibi
+          && !attention) {
+        const dim_t batch_heads = queries.dim(0) * queries.dim(1);
+        output.resize(queries.shape());
+        if (queries.dtype() == DataType::FLOAT32)
+          metal::flash_attention(queries.data<float>(), keys.data<float>(),
+                                 values.data<float>(), output.data<float>(), batch_heads,
+                                 queries.dim(2), keys.dim(2), queries.dim(3), queries_scale);
+        else
+          metal::flash_attention(queries.data<float16_t>(), keys.data<float16_t>(),
+                                 values.data<float16_t>(), output.data<float16_t>(),
+                                 batch_heads, queries.dim(2), keys.dim(2), queries.dim(3),
+                                 queries_scale);
+        return;
+      }
 #endif
 
       if (logical_key_length > 0)

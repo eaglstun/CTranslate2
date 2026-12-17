@@ -1970,6 +1970,189 @@ kernel void ct2_merged_attention_half(device half* scores                    [[b
                                       uint nt  [[threads_per_threadgroup]]) {
   ct2_merged_attention_impl<half>(scores, self_lengths, memory_lengths, a, row, tid, nt);
 }
+
+// ---- Many-query fused attention (FlashAttention-2 forward) ----  the encoder regime the
+// decode SDPA above does not cover: many queries per (batch, head), e.g. Whisper's 1500 x
+// 1500 encoder self-attention, where the unfused MatMul -> SoftMax -> MatMul materializes
+// and re-reads a [heads, S, S] score tensor (20 x 1500 x 1500 per layer for large-v3).
+// q, k, v, out are [batch*heads, seq, CT2_FA_D] contiguous, no mask. A threadgroup of
+// CT2_FA_NSG SIMD-groups owns CT2_FA_BR query rows of one (batch, head), 8 rows per
+// SIMD-group; keys stream in tiles of CT2_FA_BC through threadgroup memory. Per tile:
+// S = Q K^T, online softmax, O = diag(alpha) O + P V. All matrix math is
+// simdgroup_float8x8 (MSL has no mixed-precision simdgroup matmul), so half inputs are
+// widened to float while staging and accumulation is fp32 throughout. The running output
+// is rescaled by multiplying with a diagonal matrix, which avoids depending on the
+// unspecified lane-to-element layout of simdgroup_matrix, and the rescale is skipped
+// when no row's max moved. Developed in a standalone harness against MPSGraph's fused
+// SDPA (~/Documents/dev/ct2-ane-rig/attn_bench, 2026-12-16): 76 ms (first version)
+// -> 41 (half4 staging, 64-row tiles) -> 38 ms per 32 large-v3 layers, vs MPSGraph 30.
+// Rejected: 16 rows per SIMD-group (register spill, 474 ms); pre-transposed K (no gain).
+constant constexpr uint CT2_FA_D = 64;
+constant constexpr uint CT2_FA_BR = 64;
+constant constexpr uint CT2_FA_BC = 32;
+constant constexpr uint CT2_FA_NSG = 8;   // CT2_FA_BR / 8 rows per SIMD-group
+constant constexpr uint CT2_FA_NT = CT2_FA_NSG * 32;
+
+struct CT2FlashAttnArgs {
+  uint seq_q;
+  uint seq_k;
+  float scale;
+};
+
+template <typename T>
+inline void ct2_flash_attn_impl(device const T* q, device const T* k, device const T* v,
+                        device T* o, constant CT2FlashAttnArgs& a,
+                        uint2 tg, uint tid, uint sg, uint lane,
+                        threadgroup float* Ks, threadgroup float* Vs,
+                        threadgroup float* Ss, threadgroup float* Dg) {
+  const uint bh = tg.y;
+  const uint q0 = tg.x * CT2_FA_BR;
+  device const T* qb = q + (ulong)bh * a.seq_q * CT2_FA_D;
+  device const T* kb = k + (ulong)bh * a.seq_k * CT2_FA_D;
+  device const T* vb = v + (ulong)bh * a.seq_k * CT2_FA_D;
+  device T* ob = o + (ulong)bh * a.seq_q * CT2_FA_D;
+
+  // Stage the scaled Q tile (rows past seq_q are zero) and keep it in registers.
+  for (uint i = tid * 4; i < CT2_FA_BR * CT2_FA_D; i += CT2_FA_NT * 4) {
+    const uint r = q0 + i / CT2_FA_D;
+    float4 x = 0.0f;
+    if (r < a.seq_q)
+      x = float4(*reinterpret_cast<device const vec<T, 4>*>(qb + (ulong)r * CT2_FA_D + i % CT2_FA_D)) * a.scale;
+    *reinterpret_cast<threadgroup float4*>(Ks + i) = x;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  simdgroup_float8x8 qm[CT2_FA_D / 8];
+  for (uint d = 0; d < CT2_FA_D / 8; ++d)
+    simdgroup_load(qm[d], Ks + (sg * 8) * CT2_FA_D + d * 8, CT2_FA_D);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  simdgroup_float8x8 om[CT2_FA_D / 8];
+  for (uint d = 0; d < CT2_FA_D / 8; ++d)
+    om[d] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+  threadgroup float* S = Ss + sg * 8 * CT2_FA_BC;  // this SIMD-group's 8 x CT2_FA_BC scores
+  threadgroup float* Dm = Dg + sg * 64;     // this SIMD-group's 8 x 8 diagonal
+  const uint row = lane / 4;                // softmax: 4 lanes per row,
+  const uint part = lane % 4;               // 8 columns each
+  float m_row = -INFINITY;
+  float l_row = 0.0f;
+
+  for (uint k0 = 0; k0 < a.seq_k; k0 += CT2_FA_BC) {
+    for (uint i = tid * 4; i < CT2_FA_BC * CT2_FA_D; i += CT2_FA_NT * 4) {
+      const uint r = k0 + i / CT2_FA_D;
+      float4 kx = 0.0f, vx = 0.0f;
+      if (r < a.seq_k) {
+        const ulong at = (ulong)r * CT2_FA_D + i % CT2_FA_D;
+        kx = float4(*reinterpret_cast<device const vec<T, 4>*>(kb + at));
+        vx = float4(*reinterpret_cast<device const vec<T, 4>*>(vb + at));
+      }
+      *reinterpret_cast<threadgroup float4*>(Ks + i) = kx;
+      *reinterpret_cast<threadgroup float4*>(Vs + i) = vx;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // S = Q K^T
+    for (uint j = 0; j < CT2_FA_BC / 8; ++j) {
+      simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+      for (uint d = 0; d < CT2_FA_D / 8; ++d) {
+        simdgroup_float8x8 kt;
+        simdgroup_load(kt, Ks + (j * 8) * CT2_FA_D + d * 8, CT2_FA_D, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(acc, qm[d], kt, acc);
+      }
+      simdgroup_store(acc, S + j * 8, CT2_FA_BC);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Online softmax over this tile; keys past seq_k are masked.
+    float vals[8];
+    float tile_max = -INFINITY;
+    for (uint c = 0; c < 8; ++c) {
+      const uint col = part * 8 + c;
+      const float s = (k0 + col < a.seq_k) ? S[row * CT2_FA_BC + col] : -INFINITY;
+      vals[c] = s;
+      tile_max = max(tile_max, s);
+    }
+    tile_max = max(tile_max, simd_shuffle_xor(tile_max, 1));
+    tile_max = max(tile_max, simd_shuffle_xor(tile_max, 2));
+    const float m_new = max(m_row, tile_max);
+    const float alpha = exp(m_row - m_new);
+    float psum = 0.0f;
+    for (uint c = 0; c < 8; ++c) {
+      const float p = exp(vals[c] - m_new);
+      S[row * CT2_FA_BC + part * 8 + c] = p;
+      psum += p;
+    }
+    psum += simd_shuffle_xor(psum, 1);
+    psum += simd_shuffle_xor(psum, 2);
+    l_row = l_row * alpha + psum;
+    m_row = m_new;
+
+    // O = diag(alpha) O, skipped when no row's max moved (alpha == 1 for all 8 rows,
+    // the common case once the running max settles). simd_all is uniform across the
+    // SIMD-group, so the skip is too.
+    if (!simd_all(alpha == 1.0f)) {
+      for (uint i = lane; i < 64; i += 32)
+        Dm[i] = 0.0f;
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      if (part == 0)
+        Dm[row * 8 + row] = alpha;
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      simdgroup_float8x8 dg;
+      simdgroup_load(dg, Dm, 8);
+      for (uint d = 0; d < CT2_FA_D / 8; ++d)
+        simdgroup_multiply(om[d], dg, om[d]);
+    }
+
+    // O += P V
+    for (uint j = 0; j < CT2_FA_BC / 8; ++j) {
+      simdgroup_float8x8 pm;
+      simdgroup_load(pm, S + j * 8, CT2_FA_BC);
+      for (uint d = 0; d < CT2_FA_D / 8; ++d) {
+        simdgroup_float8x8 vm;
+        simdgroup_load(vm, Vs + (j * 8) * CT2_FA_D + d * 8, CT2_FA_D);
+        simdgroup_multiply_accumulate(om[d], pm, vm, om[d]);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);  // Ks/Vs are rewritten next tile
+  }
+
+  // O = diag(1 / l) O, then write through threadgroup memory (converting to T).
+  for (uint i = lane; i < 64; i += 32)
+    Dm[i] = 0.0f;
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+  if (part == 0)
+    Dm[row * 8 + row] = l_row > 0.0f ? 1.0f / l_row : 0.0f;
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+  simdgroup_float8x8 dg;
+  simdgroup_load(dg, Dm, 8);
+  threadgroup float* Os = Ks + (sg * 8) * CT2_FA_D;
+  for (uint d = 0; d < CT2_FA_D / 8; ++d) {
+    simdgroup_multiply(om[d], dg, om[d]);
+    simdgroup_store(om[d], Os + d * 8, CT2_FA_D);
+  }
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint i = lane; i < 8 * CT2_FA_D; i += 32) {
+    const uint r = q0 + sg * 8 + i / CT2_FA_D;
+    if (r < a.seq_q)
+      ob[(ulong)r * CT2_FA_D + i % CT2_FA_D] = T(Os[i]);
+  }
+}
+
+#define CT2_FA_KERNEL(NAME, T)                                                              \
+kernel void NAME(device const T* q [[buffer(0)]], device const T* k [[buffer(1)]],      \
+                 device const T* v [[buffer(2)]], device T* o [[buffer(3)]],            \
+                 constant CT2FlashAttnArgs& a [[buffer(4)]],                                       \
+                 uint2 tg [[threadgroup_position_in_grid]],                              \
+                 uint tid [[thread_index_in_threadgroup]],                               \
+                 uint sg [[simdgroup_index_in_threadgroup]],                             \
+                 uint lane [[thread_index_in_simdgroup]]) {                              \
+  threadgroup float KV[2 * CT2_FA_BC * CT2_FA_D];  /* K | V tiles; also Q and output staging */       \
+  threadgroup float Ss[CT2_FA_NSG * 8 * CT2_FA_BC];                                                    \
+  threadgroup float Dg[CT2_FA_NSG * 64];                                                        \
+  ct2_flash_attn_impl<T>(q, k, v, o, a, tg, tid, sg, lane, KV, KV + CT2_FA_BC * CT2_FA_D, Ss, Dg);            \
+}
+CT2_FA_KERNEL(ct2_flash_attn_float, float)
+CT2_FA_KERNEL(ct2_flash_attn_half, half)
 )MSL";
     }
 

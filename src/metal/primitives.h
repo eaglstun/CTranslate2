@@ -266,6 +266,18 @@ namespace ctranslate2 {
     void add_gumbel_noise(const float* x, float* y, dim_t size, uint64_t seed);
     void add_gumbel_noise(const float16_t* x, float16_t* y, dim_t size, uint64_t seed);
 
+    // Many-query fused attention for the unmasked encoder regime: out = softmax(scale *
+    // q k^T) v per (batch, head), never materializing the score matrix. q/out are
+    // [batch_heads, seq_q, depth], k/v [batch_heads, seq_k, depth], all contiguous.
+    // depth must be flash_attention_depth(); float32 and float16 (fp32 accumulation).
+    dim_t flash_attention_depth();
+    void flash_attention(const float* q, const float* k, const float* v, float* out,
+                         dim_t batch_heads, dim_t seq_q, dim_t seq_k, dim_t depth,
+                         float scale);
+    void flash_attention(const float16_t* q, const float16_t* k, const float16_t* v,
+                         float16_t* out, dim_t batch_heads, dim_t seq_q, dim_t seq_k,
+                         dim_t depth, float scale);
+
     // In-place attention score masks, GPU ports of primitives<CPU>::mask_attention_window
     // and ::mask_merged_attention with the same arguments. Length arrays, when given, must
     // be Metal-resident int32 (one entry per score row).
