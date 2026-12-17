@@ -1368,6 +1368,64 @@ namespace ctranslate2 {
     }
 
     namespace {
+      // Must match CT2_FA_D / CT2_FA_BR / CT2_FA_NT and CT2FlashAttnArgs in kernels_msl.h.
+      constexpr dim_t kFlashDepth = 64;
+      constexpr NSUInteger kFlashRows = 64;
+      constexpr NSUInteger kFlashThreads = 256;
+      struct FlashAttnArgs { uint32_t seq_q, seq_k; float scale; };
+
+      void flash_attention_impl(const char* pipeline_name, const void* q, const void* k,
+                                const void* v, void* out, dim_t batch_heads, dim_t seq_q,
+                                dim_t seq_k, dim_t depth, float scale) {
+        if (depth != kFlashDepth)
+          throw std::invalid_argument("metal::flash_attention: unsupported depth");
+        if (batch_heads <= 0 || seq_q <= 0)
+          return;
+        if (seq_k <= 0)
+          throw std::invalid_argument("metal::flash_attention: empty key sequence");
+        const BufferRange q_buffer = buffer_and_offset(q);
+        const BufferRange k_buffer = buffer_and_offset(k);
+        const BufferRange v_buffer = buffer_and_offset(v);
+        const BufferRange out_buffer = buffer_and_offset(out);
+        const FlashAttnArgs args{static_cast<uint32_t>(seq_q), static_cast<uint32_t>(seq_k),
+                                 scale};
+        id<MTLComputePipelineState> pso = get_pipeline(pipeline_name);
+        CommandScope command;
+        id<MTLComputeCommandEncoder> encoder = command.compute_encoder();
+        [encoder setComputePipelineState:pso];
+        [encoder setBuffer:q_buffer.buffer offset:q_buffer.offset atIndex:0];
+        [encoder setBuffer:k_buffer.buffer offset:k_buffer.offset atIndex:1];
+        [encoder setBuffer:v_buffer.buffer offset:v_buffer.offset atIndex:2];
+        [encoder setBuffer:out_buffer.buffer offset:out_buffer.offset atIndex:3];
+        [encoder setBytes:&args length:sizeof(args) atIndex:4];
+        const NSUInteger row_tiles =
+          (static_cast<NSUInteger>(seq_q) + kFlashRows - 1) / kFlashRows;
+        [encoder dispatchThreadgroups:MTLSizeMake(row_tiles,
+                                                  static_cast<NSUInteger>(batch_heads), 1)
+                threadsPerThreadgroup:MTLSizeMake(kFlashThreads, 1, 1)];
+        command.commit();
+      }
+    }
+
+    dim_t flash_attention_depth() {
+      return kFlashDepth;
+    }
+
+    void flash_attention(const float* q, const float* k, const float* v, float* out,
+                         dim_t batch_heads, dim_t seq_q, dim_t seq_k, dim_t depth,
+                         float scale) {
+      flash_attention_impl("ct2_flash_attn_float", q, k, v, out, batch_heads, seq_q, seq_k,
+                           depth, scale);
+    }
+
+    void flash_attention(const float16_t* q, const float16_t* k, const float16_t* v,
+                         float16_t* out, dim_t batch_heads, dim_t seq_q, dim_t seq_k,
+                         dim_t depth, float scale) {
+      flash_attention_impl("ct2_flash_attn_half", q, k, v, out, batch_heads, seq_q, seq_k,
+                           depth, scale);
+    }
+
+    namespace {
       // Must match CT2AttentionWindowArgs / CT2MergedAttentionArgs in kernels_msl.h.
       struct AttentionWindowArgs {
         int64_t rows, queries, keys, offset, window;

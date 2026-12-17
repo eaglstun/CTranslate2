@@ -572,6 +572,101 @@ TEST(MetalFusedSdpaTest, SoftcapAndWindowMatchReference) {
   }
 }
 
+// Many-query fused attention vs a double-precision reference. Ragged sizes on both axes
+// exercise the partial query tile and the masked key tail; the input spread makes rows'
+// running max move between key tiles, so the conditional rescale really runs.
+TEST(MetalFlashAttentionTest, MatchesReference) {
+  const dim_t D = metal::flash_attention_depth();
+  uint32_t state = 11;
+  auto next = [&state]() {
+    state = state * 1664525u + 1013904223u;
+    return static_cast<float>(state >> 8) / static_cast<float>(1u << 23) - 1.f;
+  };
+  for (const dim_t BH : {1, 3})
+  for (const dim_t SQ : {9, 64, 65, 130})
+  for (const dim_t SK : {1, 31, 33, 200})
+  for (const float spread : {1.f, 4.f})
+  for (const DataType dtype : {DataType::FLOAT32, DataType::FLOAT16}) {
+    SCOPED_TRACE(::testing::Message() << "BH=" << BH << " SQ=" << SQ << " SK=" << SK
+                 << " spread=" << spread << " fp16=" << (dtype == DataType::FLOAT16));
+    const float scale = 0.125f;
+    std::vector<float> q(BH * SQ * D), k(BH * SK * D), v(BH * SK * D);
+    for (auto& x : q) x = next() * spread;
+    for (auto& x : k) x = next() * spread;
+    for (auto& x : v) x = next();
+    const StorageView qs = StorageView({BH, SQ, D}, q).to(dtype);
+    const StorageView ks = StorageView({BH, SK, D}, k).to(dtype);
+    const StorageView vs = StorageView({BH, SK, D}, v).to(dtype);
+    const std::vector<float> qr = qs.to_float32().to_vector<float>();
+    const std::vector<float> kr = ks.to_float32().to_vector<float>();
+    const std::vector<float> vr = vs.to_float32().to_vector<float>();
+
+    std::vector<float> expected(BH * SQ * D);
+    std::vector<double> sc(SK);
+    for (dim_t bh = 0; bh < BH; ++bh)
+      for (dim_t i = 0; i < SQ; ++i) {
+        double mx = -INFINITY, sum = 0;
+        for (dim_t t = 0; t < SK; ++t) {
+          double dot = 0;
+          for (dim_t d = 0; d < D; ++d)
+            dot += double(qr[(bh * SQ + i) * D + d]) * kr[(bh * SK + t) * D + d];
+          sc[t] = dot * scale;
+          mx = std::max(mx, sc[t]);
+        }
+        for (dim_t t = 0; t < SK; ++t) { sc[t] = std::exp(sc[t] - mx); sum += sc[t]; }
+        for (dim_t d = 0; d < D; ++d) {
+          double o = 0;
+          for (dim_t t = 0; t < SK; ++t)
+            o += sc[t] * vr[(bh * SK + t) * D + d];
+          expected[(bh * SQ + i) * D + d] = float(o / sum);
+        }
+      }
+
+    const StorageView qm = qs.to(Device::METAL), km = ks.to(Device::METAL),
+                      vm = vs.to(Device::METAL);
+    StorageView out({BH, SQ, D}, dtype, Device::METAL);
+    if (dtype == DataType::FLOAT32)
+      metal::flash_attention(qm.data<float>(), km.data<float>(), vm.data<float>(),
+                             out.data<float>(), BH, SQ, SK, D, scale);
+    else
+      metal::flash_attention(qm.data<float16_t>(), km.data<float16_t>(),
+                             vm.data<float16_t>(), out.data<float16_t>(), BH, SQ, SK, D,
+                             scale);
+    expect_storage_eq(out.to_float32().to(Device::CPU), StorageView({BH, SQ, D}, expected),
+                      dtype == DataType::FLOAT16 ? 5e-3f : 1e-4f);
+  }
+}
+
+// dot_product_attention routes unmasked many-query attention to the fused kernel on
+// Metal; it must match the CPU path.
+TEST(MetalFlashAttentionTest, DotProductAttentionMatchesCpu) {
+  uint32_t state = 5;
+  auto fill = [&state](dim_t n) {
+    std::vector<float> x(n);
+    for (auto& e : x) {
+      state = state * 1664525u + 1013904223u;
+      e = static_cast<float>(state >> 8) / static_cast<float>(1u << 23) - 1.f;
+    }
+    return x;
+  };
+  const dim_t B = 2, H = 3, SQ = 70, SK = 90, D = metal::flash_attention_depth();
+  const StorageView q({B, H, SQ, D}, fill(B * H * SQ * D));
+  const StorageView k({B, H, SK, D}, fill(B * H * SK * D));
+  const StorageView v({B, H, SK, D}, fill(B * H * SK * D));
+  StorageView expected;
+  layers::dot_product_attention(q, k, v, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                0, 0, 0, expected, nullptr, false, 0.125f);
+  for (const DataType dtype : {DataType::FLOAT32, DataType::FLOAT16}) {
+    SCOPED_TRACE(dtype == DataType::FLOAT16 ? "fp16" : "fp32");
+    StorageView out(dtype, Device::METAL);
+    layers::dot_product_attention(q.to(dtype).to(Device::METAL), k.to(dtype).to(Device::METAL),
+                                  v.to(dtype).to(Device::METAL), nullptr, nullptr, nullptr,
+                                  nullptr, nullptr, 0, 0, 0, out, nullptr, false, 0.125f);
+    expect_storage_eq(out.to_float32().to(Device::CPU), expected,
+                      dtype == DataType::FLOAT16 ? 1e-2f : 1e-4f);
+  }
+}
+
 TEST(MetalAttentionMaskTest, WindowMatchesCpuPrimitive) {
   for (const dim_t queries : {1, 3, 5})
   for (const dim_t keys : {1, 7, 33, 130})
