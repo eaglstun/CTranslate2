@@ -79,11 +79,13 @@ namespace ctranslate2 {
     void sdpa(const float* queries, const float* keys, const float* values,
               const int32_t* lengths, float* output,
               dim_t num_rows, dim_t rows_per_bh, dim_t num_keys, dim_t kv_stride,
-              dim_t depth, float scale);
+              dim_t depth, float scale,
+              float softcap = 0, dim_t window = 0, dim_t offset = 0);
     void sdpa(const float16_t* queries, const float16_t* keys, const float16_t* values,
               const int32_t* lengths, float16_t* output,
               dim_t num_rows, dim_t rows_per_bh, dim_t num_keys, dim_t kv_stride,
-              dim_t depth, float scale);
+              dim_t depth, float scale,
+              float softcap = 0, dim_t window = 0, dim_t offset = 0);
 
     // Split-K (flash-decoding) form of sdpa(): the key axis is cut into num_splits chunks,
     // each (row, chunk) gets its own threadgroup, and a combine dispatch in the same
@@ -93,15 +95,23 @@ namespace ctranslate2 {
     // cross-attention). sdpa() calls sdpa_num_splits() to choose; sdpa_split() takes the
     // count explicitly (tests and benchmarks; clamped to [1, num_keys], 1 = single pass).
     // CT2_NO_METAL_SDPA_SPLIT=1 makes sdpa_num_splits() always return 1.
+    //
+    // softcap / window / offset (default off) are dot_product_attention's Gemma 2 score
+    // modifiers: score = softcap * tanh(score / softcap) when softcap > 0, and a row sees
+    // only keys [first, len) with first = max(0, min(offset + q + 1, len_row) - window)
+    // when window > 0 (q = the row's index within its batch*head block), matching
+    // primitives<CPU>::mask_attention_window.
     dim_t sdpa_num_splits(dim_t num_rows, dim_t num_keys);
     void sdpa_split(const float* queries, const float* keys, const float* values,
                     const int32_t* lengths, float* output,
                     dim_t num_rows, dim_t rows_per_bh, dim_t num_keys, dim_t kv_stride,
-                    dim_t depth, float scale, dim_t num_splits);
+                    dim_t depth, float scale, dim_t num_splits,
+                    float softcap = 0, dim_t window = 0, dim_t offset = 0);
     void sdpa_split(const float16_t* queries, const float16_t* keys, const float16_t* values,
                     const int32_t* lengths, float16_t* output,
                     dim_t num_rows, dim_t rows_per_bh, dim_t num_keys, dim_t kv_stride,
-                    dim_t depth, float scale, dim_t num_splits);
+                    dim_t depth, float scale, dim_t num_splits,
+                    float softcap = 0, dim_t window = 0, dim_t offset = 0);
 
     // Append K/V rows into a capacity-strided cache. The in-place form writes only the
     // new rows. The grow form copies the logical prefix from an old stride and appends the

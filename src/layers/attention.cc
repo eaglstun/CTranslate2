@@ -312,8 +312,13 @@ namespace ctranslate2 {
       // the unfused reference path.
       static const bool metal_sdpa_disabled = std::getenv("CT2_NO_METAL_SDPA") != nullptr;
       if (queries.device() == Device::METAL && !metal_sdpa_disabled
-          // The kernel implements none of these (upstream #2211 moved them in here).
-          && !window && !attn_logit_softcapping && !bidirectional_window
+          // The kernel implements softcapping and the causal window (upstream #2211's
+          // Gemma 2 features). It does not implement the bidirectional window, and with
+          // interleaved queries the window's row position would differ from the
+          // transposed reference below.
+          && !bidirectional_window
+          && !(window && interleaved_queries)
+          && window >= 0 && offset >= 0
           && queries.rank() == 4 && keys.rank() == 4
           && queries.dim(2) <= 8
           && queries.dim(3) <= 256  // kernel accumulator budget (CT2_SDPA_MAX_D)
@@ -346,12 +351,12 @@ namespace ctranslate2 {
           metal::sdpa(queries.data<float>(), keys.data<float>(), values.data<float>(),
                       lengths_data, output.data<float>(),
                       num_rows, rows_per_bh, num_keys, key_value_stride,
-                      depth, queries_scale);
+                      depth, queries_scale, attn_logit_softcapping, window, offset);
         else
           metal::sdpa(queries.data<float16_t>(), keys.data<float16_t>(),
                       values.data<float16_t>(), lengths_data, output.data<float16_t>(),
                       num_rows, rows_per_bh, num_keys, key_value_stride,
-                      depth, queries_scale);
+                      depth, queries_scale, attn_logit_softcapping, window, offset);
         return;
       }
 #endif
@@ -823,8 +828,9 @@ namespace ctranslate2 {
           && _rotary_embeddings
           && !_q_norm && !_k_norm && !_v_norm
           && !queries_padder
-          && _sliding_window == 0
-          && _attn_logit_softcapping == 0  // fused SDPA has no softcap
+          // Absolute windows (Gemma 2) are masked inside the fused SDPA and keep the whole
+          // cache; a sliding window trims the cache with Slide, which this layout lacks.
+          && (_sliding_window == 0 || _absolute_window)
           && !_merge_time_and_head_dims
           && fused_proj.rank() == 3
           && fused_proj.dim(1) == 1
@@ -981,8 +987,9 @@ namespace ctranslate2 {
           && !metal_kv_cache_disabled
           && !metal_sdpa_disabled
           && queries.device() == Device::METAL
-          && _sliding_window == 0
-          && _attn_logit_softcapping == 0  // fused SDPA has no softcap
+          // Absolute windows (Gemma 2) are masked inside the fused SDPA and keep the whole
+          // cache; a sliding window trims the cache with Slide, which this layout lacks.
+          && (_sliding_window == 0 || _absolute_window)
           && !_merge_time_and_head_dims
           && queries_proj.rank() == 4
           && keys_proj.rank() == 4

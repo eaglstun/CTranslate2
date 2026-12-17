@@ -928,7 +928,36 @@ softcap 50), converted fp16, M4 Max:
   match CPU fp32 on all 16 greedy tokens.
 - Gemma 2 still decodes **unfused** on Metal: the fused SDPA implements neither
   softcapping nor windows, so it is gated off for every Gemma 2 layer. Adding both to
-  the kernel is the remaining speed lever; it isn't sized yet.
+  the kernel is the remaining speed lever; it isn't sized yet. (Done in the next entry.)
+
+**Fused SDPA learns softcap + window; Gemma 2 decodes fused (2026-12-16, branch
+`perf/metal-sdpa-softcap-window`).** The fused decode kernel (single pass and split-K)
+now applies `softcap * tanh(score / softcap)` (argument clamped to ±15, the Gemma 2
+GELU NaN lesson) and limits each row to keys `[first, len)` with the CPU window
+primitive's exact `first`. Split chunks are clipped to `first`, and the combine pass
+writes zeros when every chunk is empty. The SDPA guard now admits softcap and causal
+windows (not the bidirectional window, nor window + interleaved queries), and the
+capacity KV cache / fused QKV post-processing admit absolute windows and softcap.
+Same-binary A/B, toggled with `CT2_NO_METAL_SDPA=1` (the unfused path `main` used for
+Gemma 2), ABBA, 4 processes × 3 reps, 128 greedy tokens, 21-token prompt:
+
+| Gemma 2 (shieldgemma-2b) decode | unfused | fused        | change   |
+| ------------------------------- | ------- | ------------ | -------- |
+| fp16 tok/s median [range]       | 49.7 [49.4–49.9] | **65.0** [64.5–65.6] | **+31%** |
+| fp32 tok/s median [range]       | 32.9 [32.7–33.0] | **37.8** [37.5–38.1] | +15%     |
+
+- Identical 128-token output in every run, and the same output as the previous entry.
+- New `MetalFusedSdpaTest.SoftcapAndWindowMatchReference`: R ∈ {1,3,8} queries, N ∈
+  {1,9,200} keys, softcap {0,5}, window {0,1,4,64}, two offsets, lengths on/off
+  (including fully masked rows), forced splits {1,3,7}, fp32 and fp16, against a double
+  reference. Negative controls, each caught: softcap ignored, window `first` off by
+  one, split chunk not clipped to `first` (caught only by this sweep).
+  `WindowAttentionTest` on Metal now runs the fused path (controls 1 and 2 break it).
+- `DecodeParityLLM`: Gemma 2 fp32 24/24, fp16 24/24; Qwen2.5-0.5B 24/24, 24/24.
+  Gemma 2 with a 4,301-token prompt (decode past the 4096 window, so the fused window
+  excludes keys): Metal fp32 and fp16 match CPU fp32 on 16/16 tokens.
+- Whisper large-v3 regression: 8-window transcripts byte-identical; decode sum
+  11.67–11.73 s (previous range 11.5–12.1 s). Full suite 572 passed / 0 failed.
 
 - Decoding the Core ML encoder output with CT2's Metal fp16 decoder gives identical
   text. Only the final timestamp token differs, 27.66 s vs 27.72 s, on a near-tie

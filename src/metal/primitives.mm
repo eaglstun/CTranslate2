@@ -139,9 +139,18 @@ namespace ctranslate2 {
                      dim_t kv_stride,
                      dim_t depth,
                      float scale,
-                     dim_t num_splits) {
+                     dim_t num_splits,
+                     float softcap,
+                     dim_t window,
+                     dim_t offset) {
         if (num_rows == 0 || depth == 0)
           return;
+        if (softcap < 0 || window < 0 || offset < 0)
+          throw std::invalid_argument("metal::sdpa: invalid softcap, window or offset");
+        // Must match CT2SdpaMaskArgs in kernels_msl.h.
+        struct MaskArgs { float softcap; uint32_t window; uint32_t offset; };
+        const MaskArgs mask_args{softcap, static_cast<uint32_t>(window),
+                                 static_cast<uint32_t>(offset)};
         num_splits = std::max<dim_t>(1, std::min(num_splits, num_keys));
 
         const BufferRange q_buffer = buffer_and_offset(queries);
@@ -189,6 +198,7 @@ namespace ctranslate2 {
         [encoder setBytes:&scale length:sizeof(scale) atIndex:8];
         [encoder setBytes:&has_lengths length:sizeof(has_lengths) atIndex:9];
         [encoder setBytes:&kv_stride_u length:sizeof(kv_stride_u) atIndex:10];
+        [encoder setBytes:&mask_args length:sizeof(mask_args) atIndex:13];
 
         // One threadgroup per score row (single pass) or per (split, row); the kernels
         // assume exactly CT2_SDPA_SG SIMD-groups.
@@ -247,35 +257,39 @@ namespace ctranslate2 {
     void sdpa(const float* queries, const float* keys, const float* values,
               const int32_t* lengths, float* output,
               dim_t num_rows, dim_t rows_per_bh, dim_t num_keys, dim_t kv_stride,
-              dim_t depth, float scale) {
+              dim_t depth, float scale, float softcap, dim_t window, dim_t offset) {
       sdpa_impl(kSdpaFloat, queries, keys, values, lengths, output,
                 num_rows, rows_per_bh, num_keys, kv_stride, depth, scale,
-                sdpa_num_splits(num_rows, num_keys));
+                sdpa_num_splits(num_rows, num_keys), softcap, window, offset);
     }
 
     void sdpa(const float16_t* queries, const float16_t* keys, const float16_t* values,
               const int32_t* lengths, float16_t* output,
               dim_t num_rows, dim_t rows_per_bh, dim_t num_keys, dim_t kv_stride,
-              dim_t depth, float scale) {
+              dim_t depth, float scale, float softcap, dim_t window, dim_t offset) {
       sdpa_impl(kSdpaHalf, queries, keys, values, lengths, output,
                 num_rows, rows_per_bh, num_keys, kv_stride, depth, scale,
-                sdpa_num_splits(num_rows, num_keys));
+                sdpa_num_splits(num_rows, num_keys), softcap, window, offset);
     }
 
     void sdpa_split(const float* queries, const float* keys, const float* values,
                     const int32_t* lengths, float* output,
                     dim_t num_rows, dim_t rows_per_bh, dim_t num_keys, dim_t kv_stride,
-                    dim_t depth, float scale, dim_t num_splits) {
+                    dim_t depth, float scale, dim_t num_splits,
+                    float softcap, dim_t window, dim_t offset) {
       sdpa_impl(kSdpaFloat, queries, keys, values, lengths, output,
-                num_rows, rows_per_bh, num_keys, kv_stride, depth, scale, num_splits);
+                num_rows, rows_per_bh, num_keys, kv_stride, depth, scale, num_splits,
+                softcap, window, offset);
     }
 
     void sdpa_split(const float16_t* queries, const float16_t* keys, const float16_t* values,
                     const int32_t* lengths, float16_t* output,
                     dim_t num_rows, dim_t rows_per_bh, dim_t num_keys, dim_t kv_stride,
-                    dim_t depth, float scale, dim_t num_splits) {
+                    dim_t depth, float scale, dim_t num_splits,
+                    float softcap, dim_t window, dim_t offset) {
       sdpa_impl(kSdpaHalf, queries, keys, values, lengths, output,
-                num_rows, rows_per_bh, num_keys, kv_stride, depth, scale, num_splits);
+                num_rows, rows_per_bh, num_keys, kv_stride, depth, scale, num_splits,
+                softcap, window, offset);
     }
 
     namespace {
