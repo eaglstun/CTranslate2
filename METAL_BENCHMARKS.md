@@ -1025,6 +1025,36 @@ VS Code's renderer was busy, so minimums are the robust read):
   passed / 0 failed.
 - Encoder vs Core ML's GPU path is now ~0.21 vs 0.175 s.
 
+**Encoder GEMM study (2026-12-17, M4 Max, quiet machine).** Standalone harness
+(`~/Documents/dev/ct2-ane-rig/gemm_bench/`), large-v3 encoder shapes, fp16,
+`C = A × Bᵀ`, each shape ×32 in one command buffer (one encode's worth), n=10:
+
+| Shape (M × N × K)     | MPS (CT2's path)       | MPSGraph, `optimizationLevel0` | MPSGraph, default level |
+| --------------------- | ---------------------- | ------------------------------ | ----------------------- |
+| qkv 1500×3840×1280    | 35.0 ms (13.5 TFLOPS)  | 34.9 ms                        | 161.8 ms                |
+| out 1500×1280×1280    | 12.5 ms (12.6 TFLOPS)  | 12.4 ms                        | 59.4 ms                 |
+| ffn1 1500×5120×1280   | 46.1 ms (13.6 TFLOPS)  | 45.9 ms                        | 213.2 ms                |
+| ffn2 1500×1280×5120   | 47.4 ms (13.3 TFLOPS)  | 47.2 ms                        | 263.6 ms                |
+| **one encode's GEMMs**| **141.1 ms**           | 140.3 ms                       | 697.9 ms                |
+
+- At level 0, MPSGraph's results are **bit-identical** to MPS (max diff 0.0000): it
+  dispatches the same GEMM kernel. Switching GEMM APIs gains nothing.
+- At MPSGraph's **default** optimization level the same graphs ran ~4× slower, with
+  small numeric differences. That's consistent with its documented placement pass
+  dispatching work off the GPU (likely the Neural Engine). **Always set
+  `optimizationLevel0` when benchmarking MPSGraph against GPU code.** The attention
+  harness's MPSGraph SDPA (30.2 ms / 32 layers) was re-checked at level 0: unchanged,
+  so that ceiling is a genuine GPU number.
+- Epilogue fusion is worth little: on ffn1, MPS GEMM + a separate bias + GELU kernel =
+  47.6 ms vs GEMM alone 45.9 ms vs MPSGraph fused matmul + bias + GELU 46.2 ms
+  (separate elementwise passes run at ~580 GB/s). Across the four GEMMs, fusing
+  epilogues would save ~3–4 ms per encode.
+- Encoder budget (~0.209 s): GEMMs ~141 ms, attention ~38 ms (MPSGraph 30), everything
+  else ~30 ms. The remaining levers are each a few ms: attention kernel tuning (~8),
+  reading QKV in place instead of Split + 4 transposes per layer (~5–7), epilogue
+  fusion (~3–4); the first two landed in the next entry. The encoder is ~9% of a
+  30 s large-v3 transcription; the rest is beam-search decode.
+
 **Encoder attention: MPP kernel + QKV in place (2026-12-17, branch
 `perf/metal-encoder-qkv-inplace`).** Two changes:
 1. **A Metal 4 (MPP `matmul2d`) flash attention kernel**, found by a Fable-model tuning
