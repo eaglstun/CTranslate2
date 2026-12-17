@@ -256,6 +256,22 @@ namespace ctranslate2 {
     void add_gumbel_noise(const float* x, float* y, dim_t size, uint64_t seed);
     void add_gumbel_noise(const float16_t* x, float16_t* y, dim_t size, uint64_t seed);
 
+    // In-place attention score masks, GPU ports of primitives<CPU>::mask_attention_window
+    // and ::mask_merged_attention with the same arguments. Length arrays, when given, must
+    // be Metal-resident int32 (one entry per score row).
+    void mask_attention_window(float* scores, const int32_t* lengths, dim_t rows,
+                               dim_t queries, dim_t keys, dim_t offset, dim_t window);
+    void mask_attention_window(float16_t* scores, const int32_t* lengths, dim_t rows,
+                               dim_t queries, dim_t keys, dim_t offset, dim_t window);
+    void mask_merged_attention(float* scores, const int32_t* self_lengths,
+                               const int32_t* memory_lengths, dim_t rows, dim_t self_size,
+                               dim_t memory_size, dim_t query_size, dim_t offset,
+                               dim_t window, dim_t right_window);
+    void mask_merged_attention(float16_t* scores, const int32_t* self_lengths,
+                               const int32_t* memory_lengths, dim_t rows, dim_t self_size,
+                               dim_t memory_size, dim_t query_size, dim_t offset,
+                               dim_t window, dim_t right_window);
+
     // Single-precision GEMM on the GPU via Metal Performance Shaders, matching the
     // semantics of primitives<D>::gemm: C = alpha * op(A) * op(B) + beta * C, where A,
     // B, C are row-major with leading dimensions lda/ldb/ldc and op() transposes when

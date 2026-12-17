@@ -1353,5 +1353,102 @@ namespace ctranslate2 {
       add_gumbel_noise_impl("ct2_gumbel_noise_half", x, y, size, seed);
     }
 
+    namespace {
+      // Must match CT2AttentionWindowArgs / CT2MergedAttentionArgs in kernels_msl.h.
+      struct AttentionWindowArgs {
+        int64_t rows, queries, keys, offset, window;
+        uint32_t has_lengths;
+      };
+      struct MergedAttentionArgs {
+        int64_t rows, self_size, memory_size, query_size, offset, window, right_window;
+        uint32_t has_self_lengths, has_memory_lengths;
+      };
+
+      constexpr NSUInteger kMaskThreadgroup = 128;
+
+      // Encodes one row-per-threadgroup mask kernel. Unused length slots are bound to the
+      // scores buffer (the kernel never reads them when the matching has_* flag is 0).
+      void encode_score_mask(const char* pipeline_name, void* scores, dim_t rows,
+                             const int32_t* lengths_a, const int32_t* lengths_b,
+                             bool two_length_slots, const void* args, size_t args_size) {
+        if (rows <= 0)
+          return;
+        const BufferRange scores_buffer = buffer_and_offset(scores);
+        const BufferRange a_buffer = lengths_a ? buffer_and_offset(lengths_a) : scores_buffer;
+        const BufferRange b_buffer = lengths_b ? buffer_and_offset(lengths_b) : scores_buffer;
+
+        id<MTLComputePipelineState> pso = get_pipeline(pipeline_name);
+        CommandScope command;
+        id<MTLComputeCommandEncoder> encoder = command.compute_encoder();
+        [encoder setComputePipelineState:pso];
+        [encoder setBuffer:scores_buffer.buffer offset:scores_buffer.offset atIndex:0];
+        [encoder setBuffer:a_buffer.buffer offset:a_buffer.offset atIndex:1];
+        NSUInteger args_index = 2;
+        if (two_length_slots) {
+          [encoder setBuffer:b_buffer.buffer offset:b_buffer.offset atIndex:2];
+          args_index = 3;
+        }
+        [encoder setBytes:args length:args_size atIndex:args_index];
+        [encoder dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(rows), 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(kMaskThreadgroup, 1, 1)];
+        command.commit();
+      }
+
+      void mask_attention_window_impl(const char* pipeline_name, void* scores,
+                                      const int32_t* lengths, dim_t rows, dim_t queries,
+                                      dim_t keys, dim_t offset, dim_t window) {
+        if (queries <= 0 || keys <= 0)
+          return;
+        const AttentionWindowArgs args{rows, queries, keys, offset, window,
+                                       lengths ? 1u : 0u};
+        encode_score_mask(pipeline_name, scores, rows, lengths, nullptr, false,
+                          &args, sizeof(args));
+      }
+
+      void mask_merged_attention_impl(const char* pipeline_name, void* scores,
+                                      const int32_t* self_lengths,
+                                      const int32_t* memory_lengths, dim_t rows,
+                                      dim_t self_size, dim_t memory_size, dim_t query_size,
+                                      dim_t offset, dim_t window, dim_t right_window) {
+        if (query_size <= 0 || self_size + memory_size <= 0)
+          return;
+        const MergedAttentionArgs args{rows, self_size, memory_size, query_size, offset,
+                                       window, right_window,
+                                       self_lengths ? 1u : 0u, memory_lengths ? 1u : 0u};
+        encode_score_mask(pipeline_name, scores, rows, self_lengths, memory_lengths, true,
+                          &args, sizeof(args));
+      }
+    }
+
+    void mask_attention_window(float* scores, const int32_t* lengths, dim_t rows,
+                               dim_t queries, dim_t keys, dim_t offset, dim_t window) {
+      mask_attention_window_impl("ct2_attention_window_float", scores, lengths, rows,
+                                 queries, keys, offset, window);
+    }
+
+    void mask_attention_window(float16_t* scores, const int32_t* lengths, dim_t rows,
+                               dim_t queries, dim_t keys, dim_t offset, dim_t window) {
+      mask_attention_window_impl("ct2_attention_window_half", scores, lengths, rows,
+                                 queries, keys, offset, window);
+    }
+
+    void mask_merged_attention(float* scores, const int32_t* self_lengths,
+                               const int32_t* memory_lengths, dim_t rows, dim_t self_size,
+                               dim_t memory_size, dim_t query_size, dim_t offset,
+                               dim_t window, dim_t right_window) {
+      mask_merged_attention_impl("ct2_merged_attention_float", scores, self_lengths,
+                                 memory_lengths, rows, self_size, memory_size, query_size,
+                                 offset, window, right_window);
+    }
+
+    void mask_merged_attention(float16_t* scores, const int32_t* self_lengths,
+                               const int32_t* memory_lengths, dim_t rows, dim_t self_size,
+                               dim_t memory_size, dim_t query_size, dim_t offset,
+                               dim_t window, dim_t right_window) {
+      mask_merged_attention_impl("ct2_merged_attention_half", scores, self_lengths,
+                                 memory_lengths, rows, self_size, memory_size, query_size,
+                                 offset, window, right_window);
+    }
+
   }
 }

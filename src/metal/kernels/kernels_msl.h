@@ -1828,6 +1828,104 @@ kernel void ct2_gumbel_noise_half(device const half* x [[buffer(0)]],
                                   uint gid [[thread_position_in_grid]]) {
   y[gid] = (half)((float)x[gid] + ct2_gumbel_noise(seed, gid));
 }
+
+// ---- Attention score masks (in place, one threadgroup per score row) ----
+// GPU ports of primitives<CPU>::mask_attention_window and ::mask_merged_attention.
+// The CPU versions are reached on Metal through the CPU dispatch binding, which has no
+// fp16 case (Gemma 2's sliding window threw "AttentionWindow only supports float types")
+// and costs a full GPU flush per call. Index math is signed (long) to mirror the CPU
+// code exactly, including its clamps.
+
+struct CT2AttentionWindowArgs {
+  long rows, queries, keys, offset, window;
+  uint has_lengths;
+};
+
+template <typename T>
+inline void ct2_attention_window_impl(device T* scores, device const int* lengths,
+                                      constant CT2AttentionWindowArgs& a,
+                                      uint row, uint tid, uint nt) {
+  if ((long)row >= a.rows)
+    return;
+  long position = a.offset + (long)row % a.queries + 1;
+  if (a.has_lengths)
+    position = min(position, (long)max(0, lengths[row]));
+  const long first = min(a.keys, max(0L, position - a.window));
+  device T* row_scores = scores + (ulong)row * (ulong)a.keys;
+  for (long key = tid; key < first; key += nt)
+    row_scores[key] = T(-INFINITY);
+}
+
+kernel void ct2_attention_window_float(device float* scores                  [[buffer(0)]],
+                                       device const int* lengths              [[buffer(1)]],
+                                       constant CT2AttentionWindowArgs& a     [[buffer(2)]],
+                                       uint row [[threadgroup_position_in_grid]],
+                                       uint tid [[thread_position_in_threadgroup]],
+                                       uint nt  [[threads_per_threadgroup]]) {
+  ct2_attention_window_impl<float>(scores, lengths, a, row, tid, nt);
+}
+
+kernel void ct2_attention_window_half(device half* scores                    [[buffer(0)]],
+                                      device const int* lengths               [[buffer(1)]],
+                                      constant CT2AttentionWindowArgs& a      [[buffer(2)]],
+                                      uint row [[threadgroup_position_in_grid]],
+                                      uint tid [[thread_position_in_threadgroup]],
+                                      uint nt  [[threads_per_threadgroup]]) {
+  ct2_attention_window_impl<half>(scores, lengths, a, row, tid, nt);
+}
+
+struct CT2MergedAttentionArgs {
+  long rows, self_size, memory_size, query_size, offset, window, right_window;
+  uint has_self_lengths, has_memory_lengths;
+};
+
+template <typename T>
+inline void ct2_merged_attention_impl(device T* scores, device const int* self_lengths,
+                                      device const int* memory_lengths,
+                                      constant CT2MergedAttentionArgs& a,
+                                      uint row, uint tid, uint nt) {
+  if ((long)row >= a.rows)
+    return;
+  const long depth = a.self_size + a.memory_size;
+  const long q = (long)row % a.query_size;
+  const long length = a.has_self_lengths ? (long)self_lengths[row] : a.self_size;
+  // Padded encoder queries are discarded later; keep a nonempty key range so their
+  // all-masked softmax cannot introduce NaNs (same rule as the CPU primitive).
+  const long first = (a.window && !(a.right_window && q >= length))
+                         ? max(0L, a.offset + q + 1 - a.window) : 0L;
+  const long self_end = a.right_window ? min(length, a.offset + q + a.right_window) : length;
+  const long memory_end = a.has_memory_lengths ? (long)memory_lengths[row] : a.memory_size;
+
+  const long r0_end = min(first, a.self_size);
+  const long r1_begin = clamp(self_end, 0L, a.self_size);
+  const long r2_begin = a.self_size + clamp(memory_end, 0L, a.memory_size);
+  device T* row_scores = scores + (ulong)row * (ulong)depth;
+  for (long key = tid; key < depth; key += nt) {
+    const bool masked = key < r0_end || (key >= r1_begin && key < a.self_size) || key >= r2_begin;
+    if (masked)
+      row_scores[key] = T(-INFINITY);
+  }
+}
+
+kernel void ct2_merged_attention_float(device float* scores                  [[buffer(0)]],
+                                       device const int* self_lengths         [[buffer(1)]],
+                                       device const int* memory_lengths       [[buffer(2)]],
+                                       constant CT2MergedAttentionArgs& a     [[buffer(3)]],
+                                       uint row [[threadgroup_position_in_grid]],
+                                       uint tid [[thread_position_in_threadgroup]],
+                                       uint nt  [[threads_per_threadgroup]]) {
+  ct2_merged_attention_impl<float>(scores, self_lengths, memory_lengths, a, row, tid, nt);
+}
+
+kernel void ct2_merged_attention_half(device half* scores                    [[buffer(0)]],
+                                      device const int* self_lengths          [[buffer(1)]],
+                                      device const int* memory_lengths        [[buffer(2)]],
+                                      constant CT2MergedAttentionArgs& a      [[buffer(3)]],
+                                      uint row [[threadgroup_position_in_grid]],
+                                      uint tid [[thread_position_in_threadgroup]],
+                                      uint nt  [[threads_per_threadgroup]]) {
+  ct2_merged_attention_impl<half>(scores, self_lengths, memory_lengths, a, row, tid, nt);
+}
 )MSL";
     }
 

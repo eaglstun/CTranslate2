@@ -905,7 +905,30 @@ A/B, toggled by that switch, ABBA order (new/old/old/new ×2), one process per r
   `AttentionWindow only supports float types`. Upstream #2211 moved the sliding window
   into `dot_product_attention` via `DEVICE_AND_FLOAT_DISPATCH`, which has no fp16 case
   without CUDA/MPS (Metal binds to the CPU dispatch). `BidirectionalAttentionMask`
-  has the same pattern. Not fixed here.
+  has the same pattern. Fixed by the next entry.
+
+**Attention masks on the GPU; Gemma 2 fp16 on Metal works (2026-12-16, branch
+`fix/metal-fp16-attention-masks`).** `mask_attention_window` and `mask_merged_attention`
+(which also serves `BidirectionalAttentionMask`) are now Metal kernels in fp32 and fp16,
+ported from the CPU primitives. They replace the CPU reference, which threw at fp16 and
+cost a full GPU flush per call at fp32. `CT2_NO_METAL_ATTENTION_MASK=1` restores the
+CPU reference (fp32 only). Gemma 2 = shieldgemma-2b (sliding window 4096, attention
+softcap 50), converted fp16, M4 Max:
+
+| Gemma 2 decode, 21-token prompt, 128 greedy tokens (ABBA, 4 processes × 3 reps fp32, 2 × 3 fp16) | tok/s median | range |
+| ------------------------------------------------------------------------------------------------- | ------------ | ----------- |
+| fp32, CPU-reference masks (old path)                                                               | 29.4         | 29.2–29.8   |
+| fp32, GPU masks                                                                                    | **32.1**     | 31.6–32.6   |
+| fp16, GPU masks (threw before)                                                                     | **48.9**     | 48.3–49.5   |
+
+- All three produce the identical 128-token output.
+- `DecodeParityLLM` Gemma 2 with a real 21-token prompt: fp32 24/24, fp16 24/24 (it
+  threw on `main`). Qwen2.5-0.5B unchanged at 24/24 / 24/24.
+- A 4,301-token prompt, so the 4096 window actually masks keys: Metal fp32 and fp16
+  match CPU fp32 on all 16 greedy tokens.
+- Gemma 2 still decodes **unfused** on Metal: the fused SDPA implements neither
+  softcapping nor windows, so it is gated off for every Gemma 2 layer. Adding both to
+  the kernel is the remaining speed lever; it isn't sized yet.
 
 - Decoding the Core ML encoder output with CT2's Metal fp16 decoder gives identical
   text. Only the final timestamp token differs, 27.66 s vs 27.72 s, on a near-tie
