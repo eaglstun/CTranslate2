@@ -740,9 +740,177 @@ clean — vs 0.41× RT at bring-up (2026-06-09), an ~8.6× end-to-end improvemen
   spread (74.6/79.2 tok/s fp32/fp16), bs=8 slightly better (426.8/509.6 vs 403–418/
   486–493), prefill fp16 bs=1 86→73 ms (prefill transposes now native).
 - The previously-planned levers (GEMM-epilogue fusion, on-device beam step, ICB
-  replay, GPU Conv1D) are all deprioritized: encoder ≈ 3% of the run, and the per-op
+  replay, GPU Conv1D) are all deprioritized: encoder ≈ 3% of the run (**superseded
+  2026-12-16, see below: re-measured at ~11%**), and the per-op
   encode floor priced at ~30ms/token CPU-side against ~250ms of GPU-visible work that
   turned out to be the gather. Re-profile before building any of them.
+
+**Encoder share re-measured (2026-12-16, M4 Max, `main` @ `db8fbbb8`, Release,
+ENABLE_PROFILING=OFF).** `ctranslate2.models.Whisper` directly, large-v3, the 30 s
+clip, beam 5, `max_length=448`, timestamps on, `intra_threads=8`, two warm-up passes,
+n=5 per row, one process per compute type; 123 tokens, identical every rep. Script:
+`~/Documents/dev/ct2-ane-rig/encoder_share.py`.
+
+| Metal | `encode` (to_cpu)     | `generate` from features | `generate` from encoder output | encoder share |
+| ----- | --------------------- | ------------------------ | ------------------------------ | ------------- |
+| fp16  | 0.261 s (0.260–0.263) | 2.374 s (2.370–2.407)    | 2.112 s (2.107–2.113)          | **11.0%**     |
+| fp32  | 0.342 s (0.339–0.363) | 3.349 s (3.336–3.404)    | 2.981 s (2.970–3.001)          | **10.2%**     |
+
+Encode + decode-only ≈ full, so the split is clean. The earlier "≈ 3%" figure does not
+hold on this build. An encoder off the GPU is now worth up to ~0.26 s per 30 s window,
+and more on long audio if encoding the next window overlaps decoding the current one.
+
+**Same encoder through Core ML (2026-12-16, same machine and input).** openai-whisper
+large-v3 encoder traced and converted with coremltools 9.0 (torch 2.7.0) to a
+static-shape fp16 ML Program (`[1,128,3000]`, stock PyTorch layout, _not_ the ANE
+rewrite), fed the identical faster-whisper mel. `MLComputePlan` places all 743 compute
+ops on the Neural Engine under `CPU_AND_NE`. n=10 per row, one process per config,
+two warm-ups. Scripts: `~/Documents/dev/ct2-ane-rig/{convert_encoder,ane_encoder_ab,placement}.py`.
+
+| Encoder (fp16, one 30 s window) | median  | range       | first load |
+| ------------------------------- | ------- | ----------- | ---------- |
+| CT2 Metal (`encode`, above)     | 0.261 s | 0.260–0.263 | —          |
+| Core ML `CPU_AND_GPU`           | 0.175 s | 0.175–0.176 | 2.0 s      |
+| Core ML `CPU_AND_NE`            | 0.596 s | 0.594–0.597 | 9.9 s      |
+| Core ML `ALL` (chooses the ANE) | 0.595 s | 0.595–0.596 | 10.1 s     |
+
+- **Core ML on the GPU beats this fork's Metal encoder by ~33% (~86 ms per window).**
+  That gap is ours to close in the Metal encoder path, ANE or not.
+- The stock-layout encoder on the ANE is 2.3× slower than Metal. **The ANE-shaped
+  rewrite** (whisper.cpp's `WhisperANE` classes, its `--optimize-ane` path: (B,C,1,S)
+  layout, 1×1 Conv2d, per-head attention, `LayerNormANE`) does better but still loses:
+
+  | ANE-shaped encoder, fp16 | median  | range       | first load |
+  | ------------------------ | ------- | ----------- | ---------- |
+  | Core ML `CPU_AND_NE`     | 0.462 s | 0.456–0.464 | 19.8 s     |
+  | Core ML `CPU_AND_GPU`    | 0.238 s | 0.236–0.239 | 4.3 s      |
+
+  All 2,441 compute ops are planned on the ANE, so this is the ANE's own speed on this
+  model, not fallback. **Verdict: on M4 Max the ANE is not a latency win for the
+  large-v3 encoder (1.8× slower than Metal).** What's left untested is concurrency:
+  the ANE encoding the next window while the GPU decodes the current one. That only
+  works where windows are fixed in advance (e.g. VAD-chunked batched transcription),
+  not in sequential long-form mode, where the next window's start depends on the
+  previous window's last timestamp. Power draw is also unmeasured.
+
+**Concurrency tested (2026-12-16, same machine): faster, but the ANE changes
+transcripts.** 8 fixed 30 s windows of synthesized speech (`say` reading README.md),
+beam 5, Metal fp16 decoder, one process per mode in ABCCBA order, warm-up plus 2 timed
+rounds each. Script: `~/Documents/dev/ct2-ane-rig/pipeline.py`. Firefox's GPU helper
+was at ~64% CPU and the second half of the run drifted slower in every mode, so the
+first-half pair is the cleaner comparison:
+
+| Mode (8 windows)                                  | wall, 1st half  | wall, 2nd half  | decode sum |
+| ------------------------------------------------- | --------------- | --------------- | ---------- |
+| `seq`: Metal encode + decode                      | 13.68 / 13.66 s | 15.13 / 17.08 s | 11.6 s     |
+| `ane_pipe`: ANE encodes ahead, Metal decodes      | 12.31 / 12.22 s | 13.08 / 12.98 s | 11.3 s     |
+| `gpu_pipe` (control): 2nd Metal replica encodes   | 13.57 / 13.63 s | 13.56 / 14.25 s | 13.3 s     |
+
+- The ANE pipeline hides the encoder, ~10% faster (near the 11% ceiling). Decode time
+  does not rise with the ANE busy, so there is no visible bandwidth contention. The GPU
+  control gains nothing: both threads fight over the GPU, and decode slows to 13.3 s.
+- **Blocker: 1 of 8 windows transcribes differently with an ANE encoder.** Window 4
+  turns lowercase and unpunctuated and drops its last ~8 words. `window_flip.py 4`
+  pins it on the ANE: CT2 Metal fp16, CT2 CPU fp32, and Core ML GPU (both layouts) all
+  agree; both Core ML ANE builds flip, with either a Metal fp16 or a CPU fp32 decoder.
+  ANE encoder output is at cosine 0.9995 to CPU fp32, against 0.99998 for GPU fp16.
+  The flipped beam scores *better* (−0.077 vs −0.103), so this is the encoding
+  itself, not a decode tie. Not shippable under this fork's byte-identical transcript
+  bar.
+
+**Where the Metal encoder's time goes (2026-12-16, same machine).** Profiling build
+(`ENABLE_PROFILING=ON`, own prefix; loaded lib confirmed with `DYLD_PRINT_LIBRARIES`),
+12 encodes of the 30 s clip, fp16. Script: `~/Documents/dev/ct2-ane-rig/profile_encode.py`.
+
+| Op (`CT2_AUTO_PROFILE=metal`, GPU-inclusive) | share  |
+| -------------------------------------------- | ------ |
+| `Gemm` (QKV/out projections, MLP)            | 38.0%  |
+| `MatMul` (attention QKᵀ and AV)              | 25.5%  |
+| `Transpose`                                  | 5.0%   |
+| `BiasAdd`                                    | 4.6%   |
+| `SoftMax` (attention)                        | 4.1%   |
+| `Conv1D`                                     | 2.4%   |
+| `LayerNorm` / `Split`                        | 2.3% / 1.8% |
+
+`CT2_METAL_STATS=1` on the clean build, per encode: GPU busy ~234 ms of ~260 ms;
+~174 ms CPU wait for command-buffer slots; ~100 flushes with ~31 ms flush wait. **The
+encoder is GPU-bound**, so the 86 ms gap to Core ML's GPU path is in kernel work, not
+host overhead. The per-scope sync inflates the metal-profile encode to ~0.55 s, so
+read its column as proportions only.
+
+Leads, largest first (none built yet):
+1. **Encoder attention is unfused.** The fused Metal SDPA only accepts
+   `queries.dim(2) <= 8` (`attention.cc`), which suits decode. The encoder's 1,500
+   queries fall back to `MatMul` → `SoftMax` → `MatMul`, materializing 20×1500×1500
+   fp16 scores per layer, ~90 MB written and re-read about 4× = ~11.5 GB of traffic
+   per encode [estimate]. A many-query (flash-style) Metal attention kernel is the
+   candidate. `MatMul` + `SoftMax` together are ~30% of GPU-inclusive time.
+2. `gemm_batch_strided_impl` encodes one MPS GEMM per head (20 per attention
+   `MatMul`). That's minor at these sizes, but it's free to batch with MPS's
+   matrices/batch descriptors.
+3. `Transpose` + `BiasAdd` + `Split` (~11%) are separate full-tensor passes that a
+   fused QKV epilogue could absorb (the decode path already has `can_fuse_qkv_post`).
+
+**Sizing leads 1 and 2: attention micro-benchmark (2026-12-16, same machine).** A
+standalone ObjC harness runs the encoder's self-attention shape (1×20×1500×64 fp16,
+chained through 32 layers like one encode), n=10, variants interleaved each round
+after 2 warm-ups. All agree with C to cosine 0.9999998. Source:
+`~/Documents/dev/ct2-ane-rig/attn_bench/attn_bench.m`.
+
+| Variant (32 layers)                                           | median   | range         | per layer |
+| ------------------------------------------------------------- | -------- | ------------- | --------- |
+| A: CT2's pattern (20 per-head MPS GEMMs, softmax, 20 GEMMs)   | 110.4 ms | 106.5–117.4   | 3.45 ms   |
+| A2: same, heads batched (`batchSize = 20`, multi-matrix desc) | 69.1 ms  | 68.4–71.7     | 2.16 ms   |
+| B: MPSGraph matmul → softMax → matmul                         | 30.3 ms  | 30.2–30.6     | 0.95 ms   |
+| C: MPSGraph `scaledDotProductAttention` (fused)               | 30.2 ms  | 30.1–30.8     | 0.95 ms   |
+
+- **Fused attention is worth ~80 ms per encode**, about the whole 86 ms gap to Core
+  ML's GPU encoder. B matches C bit for bit (max diff 0): MPSGraph's compiler fuses
+  the unfused pattern itself.
+- **Batching the heads alone is worth ~41 ms.** This corrects the "minor" call in lead
+  2 above. Twenty sequential 1500×1500×64 GEMMs underfill the GPU. The fix is local
+  to `gemm_batch_strided_impl`: set `batchSize` with a `matrices:`/`matrixBytes:`
+  descriptor when strides are uniform. No new kernel.
+- A uses `MPSMatrixSoftMax` in place of CT2's own MSL softmax, so its absolute time
+  approximates CT2's attention cost rather than reproducing it.
+
+**Lead 2 shipped: batched-head MPS GEMM (2026-12-16, branch
+`perf/metal-batched-head-gemm`).** `gemm_batch_strided_impl` now encodes one batched
+`MPSMatrixMultiplication` when every operand's stride is a valid `matrixBytes`, and the
+per-matrix loop otherwise. `CT2_NO_METAL_BATCHED_GEMM=1` restores the loop. Same-binary
+A/B, toggled by that switch, ABBA order (new/old/old/new ×2), one process per run:
+
+| Whisper large-v3 fp16, 30 s clip (4 processes × 5 reps per side) | old (loop) | new (batched) |
+| --------------------------------------------------------------- | ---------- | ------------- |
+| `encode` median [range]                                          | 0.270 s [0.260–0.375] | **0.248 s** [0.233–0.352] |
+| full `generate` median [range]                                   | 2.438 s [2.336–3.167] | **2.339 s** [2.310–2.841] |
+| tokens (123), deterministic                                      | same       | same          |
+
+- Encode is **−22 ms (−8%)** and the full run −4%. That's about half the micro-benchmark's
+  −41 ms, plausibly because CT2's own softmax and command-buffer batching already hid
+  part of the per-head launch cost. The upper tails are background-load outliers;
+  read the medians.
+- 8 windows of synthesized speech (`pipeline.py seq`, 4 processes × 2 rounds):
+  transcripts **byte-identical** between paths in every run; encode sum 2.09–2.14 s →
+  1.88–2.07 s.
+- Parity: full C++ suite 566 passed / 0 failed (17 `Drama*` skips need CUDA or
+  weights). New `OpDeviceTest.BatchedMatMulMatchesCpu` (5 shapes × fp32/fp16, every
+  transpose combination); a one-matrix-descriptor negative control makes it fail.
+  `DecodeParityLLM` on Qwen2.5-0.5B with a 21-token prompt (so prefill takes the
+  batched path): fp32 24/24, fp16 24/24 on both paths. Gemma 2 (shieldgemma-2b) fp32
+  Metal == CPU on both paths.
+- MPS ignored `batchSize = 1` on a multi-matrix descriptor (it still computed every
+  matrix), so the descriptor's `matrices:` count is what sizes the batch.
+- **Found while testing, pre-existing on `main`:** Gemma 2 on Metal **fp16** throws
+  `AttentionWindow only supports float types`. Upstream #2211 moved the sliding window
+  into `dot_product_attention` via `DEVICE_AND_FLOAT_DISPATCH`, which has no fp16 case
+  without CUDA/MPS (Metal binds to the CPU dispatch). `BidirectionalAttentionMask`
+  has the same pattern. Not fixed here.
+
+- Decoding the Core ML encoder output with CT2's Metal fp16 decoder gives identical
+  text. Only the final timestamp token differs, 27.66 s vs 27.72 s, on a near-tie
+  (beam score −0.1354 vs −0.1352). Encoder output vs CT2: cosine 0.99986 (GPU) /
+  0.99895 (ANE).
 
 ## Head-to-head vs upstream `Device::MPS` (2026-11-13)
 

@@ -564,6 +564,8 @@ buffer** that is committed without waiting.
   ops run faster in separate buffers; with the rule they get one buffer each.
 - **In-flight bound:** the queue's own 64-buffer limit. Upstream's limit of 8 measured
   slower here and saved no memory (`CT2_METAL_CB_MAX_INFLIGHT` overrides).
+- `CT2_NO_METAL_BATCHED_GEMM=1` restores one MPS encode per batch index in batched
+  `MatMul` (the default since 2026-12-16 is one batched MPS encode, `gemm.mm`).
 - `CT2_NO_METAL_CB_BATCH=1` restores one buffer per op. `CT2_METAL_STATS=1` now also
   reports ops, partial-batch flushes, time blocked acquiring a buffer and summed GPU time.
 

@@ -673,6 +673,67 @@ TEST(CUDAOpTest, HalfWeightGemmLargeBatch) {
 }
 #endif
 
+// Batched MatMul (rank-4, several batch x head slices) against the CPU fp32 reference,
+// in fp32 and, off CPU, fp16. Covers every transpose combination, sizes that are not
+// multiples of any tile, and a non-unit alpha (attention scores use alpha = 1/sqrt(d)).
+// On Metal this is the path that encodes all slices in one batched MPS call.
+TEST_P(OpDeviceTest, BatchedMatMulMatchesCpu) {
+  const Device device = GetParam();
+  struct Case { dim_t batch, heads, m, n, k; bool trans_a, trans_b; float alpha; };
+  const std::vector<Case> cases = {
+    {2, 3, 17, 19, 8, false, true, 0.25f},   // scores = alpha * q k^T
+    {2, 3, 17, 8, 19, false, false, 1.f},    // out = p v
+    {1, 4, 64, 64, 64, false, true, 0.125f}, // Whisper-like head size
+    {3, 2, 5, 7, 9, true, false, 1.f},
+    {3, 2, 5, 7, 9, true, true, 0.5f},
+  };
+
+  uint32_t state = 12345;
+  auto next = [&state]() {  // deterministic values in [-1, 1)
+    state = state * 1664525u + 1013904223u;
+    return static_cast<float>(state >> 8) / static_cast<float>(1u << 23) - 1.f;
+  };
+  auto fill = [&](dim_t size) {
+    std::vector<float> values(size);
+    for (auto& v : values)
+      v = next();
+    return values;
+  };
+
+  std::vector<DataType> dtypes = {DataType::FLOAT32};
+  if (device != Device::CPU)
+    dtypes.push_back(DataType::FLOAT16);
+
+  for (const auto& c : cases) {
+    const Shape a_shape = c.trans_a ? Shape{c.batch, c.heads, c.k, c.m}
+                                    : Shape{c.batch, c.heads, c.m, c.k};
+    const Shape b_shape = c.trans_b ? Shape{c.batch, c.heads, c.n, c.k}
+                                    : Shape{c.batch, c.heads, c.k, c.n};
+    const std::vector<float> a_values = fill(c.batch * c.heads * c.m * c.k);
+    const std::vector<float> b_values = fill(c.batch * c.heads * c.k * c.n);
+    const ops::MatMul matmul(c.trans_a, c.trans_b, c.alpha);
+
+    for (const DataType dtype : dtypes) {
+      SCOPED_TRACE(std::string("m=") + std::to_string(c.m) + " n=" + std::to_string(c.n)
+                   + " k=" + std::to_string(c.k) + " trans_a=" + std::to_string(c.trans_a)
+                   + " trans_b=" + std::to_string(c.trans_b)
+                   + (dtype == DataType::FLOAT16 ? " fp16" : " fp32"));
+      // Round the inputs to the tested type first, so the reference only differs by
+      // accumulation and output rounding.
+      const StorageView a_ref = StorageView(a_shape, a_values).to(dtype).to_float32();
+      const StorageView b_ref = StorageView(b_shape, b_values).to(dtype).to_float32();
+      StorageView expected;
+      matmul(a_ref, b_ref, expected);
+
+      StorageView out(dtype, device);
+      matmul(a_ref.to(dtype).to(device), b_ref.to(dtype).to(device), out);
+      ASSERT_EQ(out.shape(), expected.shape());
+      expect_storage_eq(out.to_float32().to(Device::CPU), expected,
+                        dtype == DataType::FLOAT16 ? 2e-2 : 1e-4);
+    }
+  }
+}
+
 TEST_P(OpDeviceFPTest, Gemm) {
   const Device device = GetParam().device;
   const DataType dtype = GetParam().dtype;

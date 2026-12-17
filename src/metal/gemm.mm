@@ -111,6 +111,65 @@ namespace ctranslate2 {
         // mm is owned by the thread-local cache; do not release.
       }
 
+      // Batched form of encode_gemm(): batch_size GEMMs whose operands sit at a fixed
+      // element stride from one another, in a single MPS encode. Returns false (encoding
+      // nothing) when a stride cannot be expressed as an MPS matrixBytes. MPS processes
+      // every matrix the descriptors describe (setting batchSize = 1 did not limit it in
+      // testing), so the descriptors' `matrices:` count is what sizes the batch, and the
+      // same cached kernel object serves batched and single-matrix encodes.
+      bool encode_gemm_batched(id<MTLCommandBuffer> command_buffer,
+                               bool transpose_a, bool transpose_b,
+                               dim_t m, dim_t n, dim_t k,
+                               float alpha, float beta,
+                               id<MTLBuffer> a, NSUInteger a_offset, dim_t lda, dim_t stridea,
+                               id<MTLBuffer> b, NSUInteger b_offset, dim_t ldb, dim_t strideb,
+                               id<MTLBuffer> c, NSUInteger c_offset, dim_t ldc, dim_t stridec,
+                               dim_t batch_size, size_t element_size, MPSDataType data_type) {
+        const NSUInteger a_rows = transpose_a ? k : m;
+        const NSUInteger a_cols = transpose_a ? m : k;
+        const NSUInteger b_rows = transpose_b ? n : k;
+        const NSUInteger b_cols = transpose_b ? k : n;
+
+        // matrixBytes must be a multiple of rowBytes and at least rows * rowBytes.
+        auto valid = [](dim_t stride, dim_t ld, NSUInteger rows) {
+          return ld > 0 && stride > 0 && stride % ld == 0
+                 && static_cast<NSUInteger>(stride / ld) >= rows;
+        };
+        if (!valid(stridea, lda, a_rows) || !valid(strideb, ldb, b_rows)
+            || !valid(stridec, ldc, static_cast<NSUInteger>(m)))
+          return false;
+
+        auto batched_descriptor = [&](NSUInteger rows, NSUInteger columns, dim_t ld,
+                                      dim_t stride) {
+          return [MPSMatrixDescriptor
+                   matrixDescriptorWithRows:rows
+                                    columns:columns
+                                   matrices:static_cast<NSUInteger>(batch_size)
+                                   rowBytes:static_cast<NSUInteger>(ld) * element_size
+                                matrixBytes:static_cast<NSUInteger>(stride) * element_size
+                                   dataType:data_type];
+        };
+
+        MPSMatrix* a_matrix = [[MPSMatrix alloc] initWithBuffer:a offset:a_offset
+                                 descriptor:batched_descriptor(a_rows, a_cols, lda, stridea)];
+        MPSMatrix* b_matrix = [[MPSMatrix alloc] initWithBuffer:b offset:b_offset
+                                 descriptor:batched_descriptor(b_rows, b_cols, ldb, strideb)];
+        MPSMatrix* c_matrix = [[MPSMatrix alloc] initWithBuffer:c offset:c_offset
+                                 descriptor:batched_descriptor(m, n, ldc, stridec)];
+
+        MPSMatrixMultiplication* mm = cached_gemm(m, n, k, transpose_a, transpose_b, alpha, beta);
+        [mm encodeToCommandBuffer:command_buffer
+                       leftMatrix:a_matrix
+                      rightMatrix:b_matrix
+                     resultMatrix:c_matrix];
+
+        [a_matrix release];
+        [b_matrix release];
+        [c_matrix release];
+        // mm is owned by the thread-local cache; do not release.
+        return true;
+      }
+
       // Encodes y = alpha * op(matrix) * x + beta * y. rows/columns describe op(matrix),
       // so the stored matrix dimensions are reversed when transpose is true.
       void encode_gemv(id<MTLCommandBuffer> command_buffer,
@@ -230,6 +289,27 @@ namespace ctranslate2 {
 
         CommandScope command;
         id<MTLCommandBuffer> command_buffer = command.command_buffer();
+
+        // One batched MPS encode instead of batch_size separate ones. Separate encodes of
+        // a mid-size GEMM run back to back and underfill the GPU: Whisper large-v3's
+        // encoder attention (20 heads x 1500x1500x64 per MatMul) measured 110 -> 69 ms per
+        // 32 layers in a standalone harness, and encode 270 -> 248 ms end to end
+        // (METAL_BENCHMARKS.md, 2026-12-16). CT2_NO_METAL_BATCHED_GEMM=1 restores the
+        // loop. MPS reads
+        // matrix i at offset + i * matrixBytes, and requires matrixBytes to be a multiple
+        // of rowBytes and at least rows * rowBytes; fall back to the loop otherwise.
+        static const bool batched_disabled = std::getenv("CT2_NO_METAL_BATCHED_GEMM") != nullptr;
+        if (!batched_disabled && batch_size > 1
+            && encode_gemm_batched(command_buffer, transpose_a, transpose_b, m, n, k,
+                                   alpha, beta,
+                                   a_buffer.buffer, a_buffer.offset, lda, stridea,
+                                   b_buffer.buffer, b_buffer.offset, ldb, strideb,
+                                   c_buffer.buffer, c_buffer.offset, ldc, stridec,
+                                   batch_size, element_size, data_type)) {
+          command.commit();
+          return;
+        }
+
         for (dim_t i = 0; i < batch_size; ++i) {
           encode_gemm(command_buffer, transpose_a, transpose_b, m, n, k, alpha, beta,
                       a_buffer.buffer, a_buffer.offset + i * stridea * element_size, lda,
